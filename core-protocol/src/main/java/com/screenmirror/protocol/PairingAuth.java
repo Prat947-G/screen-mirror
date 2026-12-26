@@ -245,7 +245,8 @@ public final class PairingAuth {
             @Override
             public boolean equals(Object obj) {
                 if (this == obj) return true;
-                if (!(obj instanceof EcPoint other)) return false;
+                if (!(obj instanceof EcPoint)) return false;
+                EcPoint other = (EcPoint) obj;
                 if (this.isInfinity() || other.isInfinity()) {
                     return this.isInfinity() && other.isInfinity();
                 }
