@@ -312,7 +312,6 @@ class AudioReceiver(
         synchronized(audioLock) {
             if (!running.get()) return
             val track = audioTrack ?: return
-            applyAvSyncDriftControl(track, item.ptsUs)
 
             if (!item.isOpus) {
                 try {
@@ -404,7 +403,7 @@ class AudioReceiver(
         private const val MAX_DRIFT_CLAMP_US = 140_000L
         private const val MAX_STALE_PACKET_US = 120_000L
         private const val AV_DRIFT_THRESHOLD_US = 35_000L
-        private const val AV_HARD_DROP_LAG_US = 70_000L
+        private const val AV_HARD_DROP_LAG_US = 350_000L
         private const val VIDEO_CLOCK_STALE_MS = 500L
         private const val PCM_SCRATCH_BYTES = 8192
         private const val MAX_QUEUE_FRAMES = 16

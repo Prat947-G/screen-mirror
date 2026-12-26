@@ -212,13 +212,13 @@ class ScreenCaptureService : Service() {
                 lastFecRepairs = snap.fecRepairs
                 lastDroppedFrames = snap.droppedFrames
 
-                val denom = framesDelta.coerceAtLeast(1L)
-                val lossRatio = if (framesDelta > 0) {
+                val denom = framesDelta.coerceAtLeast(8L)
+                val lossRatio = if (framesDelta >= 6L) {
                     (dropDelta.toDouble() / denom).coerceIn(0.0, 1.0)
-                } else if (dropDelta > 0 || pliDelta > 0) {
+                } else if (dropDelta >= 3L || pliDelta >= 2L) {
                     0.05
                 } else 0.0
-                val fecRate = if (framesDelta > 0) {
+                val fecRate = if (framesDelta >= 6L) {
                     (fecDelta.toDouble() / denom).coerceIn(0.0, 1.0)
                 } else 0.0
 
@@ -935,7 +935,7 @@ class ScreenCaptureService : Service() {
                                 Arrays.fill(pcmBatch, 0, read, 0.toByte())
                             }
                         } else if (vol < 0.99f) {
-                            val gain = vol * vol
+                            val gain = vol
                             var i = 0
                             while (i + 1 < read) {
                                 val lo = pcmBatch[i].toInt() and 0xFF

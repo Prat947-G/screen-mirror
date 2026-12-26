@@ -774,7 +774,7 @@ class SenderActivity : Activity() {
         try {
             val targetIp = InetAddress.getByName(parsed.host)
             val targetSockAddr = InetSocketAddress(targetIp, parsed.port)
-            val offeredCaps: Byte = if (currentPreset != ScreenCaptureService.PRESET_CHEAP_TV_540P
+            val offeredCaps: Byte = if (currentPreset == ScreenCaptureService.PRESET_HIGH_QUALITY
                 && ScreenCaptureService.supportsHardwareHevcEncoder()
             ) {
                 (PairingAuth.CODEC_CAP_H264.toInt() or PairingAuth.CODEC_CAP_HEVC.toInt()).toByte()
