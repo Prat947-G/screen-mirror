@@ -718,7 +718,8 @@ class SenderActivity : Activity() {
             keys?.zeroizeAll()
             runOnUiThread {
                 btnStartCast.isEnabled = true
-                telemetryText.text = "Pairing failed: ${e.message ?: "authentication error"}"
+                telemetryText.text =
+                    "Pairing failed (${e.javaClass.simpleName}): ${e.message ?: "no detail"}"
             }
         } finally {
             pairingInFlight.set(false)

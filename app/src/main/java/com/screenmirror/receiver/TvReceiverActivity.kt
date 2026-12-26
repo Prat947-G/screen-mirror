@@ -487,7 +487,16 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         try {
             client.tcpNoDelay = true
             val deadlineNs = System.nanoTime() + TCP_PAIR_MAX_WALL_MS * 1_000_000L
-            val senderIp = DiscoveryManager.normalizeLanIpv4(client.inetAddress?.hostAddress) ?: return
+            val rawHost = client.inetAddress?.hostAddress
+            val senderIp = DiscoveryManager.normalizeLanIpv4(rawHost)
+            if (senderIp == null) {
+                mainHandler.post {
+                    if (pairingRunning.get()) {
+                        tvStatusTitle.text = "Rejected TCP IP: ${rawHost ?: "null"}"
+                    }
+                }
+                return
+            }
             val peerKey = "$senderIp:${client.port}"
             val mediaPeerEndpoint = "$senderIp:0"
             val dis = DataInputStream(BufferedInputStream(client.getInputStream(), 2048))
@@ -527,7 +536,14 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
                 )
                 if (won) return
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t !is java.io.EOFException && t !is java.net.SocketTimeoutException && pairingRunning.get()) {
+                mainHandler.post {
+                    if (pairingRunning.get()) {
+                        tvStatusTitle.text = "TCP err: ${t.javaClass.simpleName}: ${t.message ?: ""}"
+                    }
+                }
+            }
         } finally {
             closeQuietly(client)
         }
