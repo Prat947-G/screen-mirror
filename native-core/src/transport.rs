@@ -647,8 +647,6 @@ impl NativeTransport {
 
         let mut scratch = [0u8; MAX_UDP_DATAGRAM];
         let mut start_idx = 0usize;
-        let mut packets_sent_in_frame = 0usize;
-        let pace_burst = frag_count > 12;
         while start_idx < frag_count {
             let end_idx = frag_count.min(start_idx + group_size);
             let group_id = (self.fec_group_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
@@ -683,10 +681,6 @@ impl NativeTransport {
                 {
                     let _ = sock.send_to(&scratch[..sealed_len], peer);
                     self.counters.packets_tx.fetch_add(1, Ordering::Relaxed);
-                    packets_sent_in_frame += 1;
-                    if pace_burst && packets_sent_in_frame % 8 == 0 {
-                        thread::sleep(Duration::from_micros(60));
-                    }
                 }
             }
 
@@ -710,10 +704,6 @@ impl NativeTransport {
                     {
                         let _ = sock.send_to(&scratch[..sealed_len], peer);
                         self.counters.packets_tx.fetch_add(1, Ordering::Relaxed);
-                        packets_sent_in_frame += 1;
-                        if pace_burst && packets_sent_in_frame % 8 == 0 {
-                            thread::sleep(Duration::from_micros(60));
-                        }
                     }
                 }
             }

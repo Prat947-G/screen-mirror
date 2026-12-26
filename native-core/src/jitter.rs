@@ -8,7 +8,7 @@ pub const PROTOCOL_VERSION: u8 = 1;
 pub const HEADER_SIZE: usize = 28;
 pub const MAX_FRAGMENTS_PER_FRAME: u16 = 1024;
 pub const PLI_COOLDOWN_MS: u64 = 350;
-pub const MAX_IN_FLIGHT_FRAMES: usize = 2;
+pub const MAX_IN_FLIGHT_FRAMES: usize = 4;
 const MAX_PENDING_PARITY_FRAMES: usize = MAX_IN_FLIGHT_FRAMES * 4;
 
 pub const TYPE_VIDEO: u8 = 0x01;

@@ -235,8 +235,8 @@ public final class AdaptiveController {
 
         boolean severeThermal = thermalStatus >= 3;
         boolean moderateThermal = thermalStatus == 2;
-        boolean heavyCongestion = safeLoss > 0.03
-                || safeNack >= 2
+        boolean heavyCongestion = safeLoss > 0.05
+                || safeNack >= 4
                 || rttEwmaMs > qualityPreset.heavyRttThresholdMs
                 || severeThermal;
         boolean mildCongestion = !heavyCongestion
