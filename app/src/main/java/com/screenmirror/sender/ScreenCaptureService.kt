@@ -1157,14 +1157,14 @@ class ScreenCaptureService : Service() {
         dispH: Int,
         hasNativeTarget: Boolean
     ) {
-        val scaled = AdaptiveController.computeTargetDimensions(dispW, dispH, 1280)
-        var bw = scaled.width
-        var bh = scaled.height
-        if (bh > 720) {
-            val ratio = 720.0 / bh.toDouble()
-            bw = ((bw * ratio).toInt() / 16 * 16).coerceAtLeast(160)
-            bh = 720
+        val maxEdge = when (currentPreset) {
+            PRESET_CHEAP_TV_540P -> 960
+            PRESET_BALANCED_720P -> 1280
+            else -> 1440
         }
+        val scaled = AdaptiveController.computeTargetDimensions(dispW, dispH, maxEdge)
+        val bw = scaled.width
+        val bh = scaled.height
 
         val bThread = HandlerThread("sm-browser-cap").apply { start() }
         val bHandler = Handler(bThread.looper)
@@ -1739,12 +1739,12 @@ class ScreenCaptureService : Service() {
                 svc.engine?.sendInputEvent(action, normX, normY)
             }
         }
-        private const val BROWSER_MIN_INTERVAL_NS = 50_000_000L // 20 fps max
-        private const val BROWSER_DEFAULT_INTERVAL_NS = 55_000_000L // ~18 fps
-        private const val BROWSER_MAX_INTERVAL_NS = 100_000_000L // 10 fps min
-        private const val BROWSER_MIN_JPEG_QUALITY = 55
-        private const val BROWSER_DEFAULT_JPEG_QUALITY = 70
-        private const val BROWSER_MAX_JPEG_QUALITY = 80
+        private const val BROWSER_MIN_INTERVAL_NS = 33_333_333L // 30 fps max
+        private const val BROWSER_DEFAULT_INTERVAL_NS = 40_000_000L // 25 fps
+        private const val BROWSER_MAX_INTERVAL_NS = 80_000_000L // 12.5 fps min
+        private const val BROWSER_MIN_JPEG_QUALITY = 68
+        private const val BROWSER_DEFAULT_JPEG_QUALITY = 82
+        private const val BROWSER_MAX_JPEG_QUALITY = 88
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_DATA_INTENT = "extra_data_intent"
         const val EXTRA_ENDPOINT = "extra_endpoint"
