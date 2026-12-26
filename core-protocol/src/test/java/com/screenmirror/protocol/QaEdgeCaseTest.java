@@ -618,7 +618,7 @@ public final class QaEdgeCaseTest {
         assertTrue(p.width == 960 && p.height == 540 && p.targetFps == 30 && p.bitrateBps == AdaptiveController.MIN_BITRATE_BPS,
                 "expected 540p30 at MIN_BITRATE_BPS");
 
-        // Sustained healthy recovery back to 1080p60 @ BALANCED max (16 Mbps)
+        // Sustained healthy recovery back to 1080p60 @ BALANCED max (10 Mbps)
         for (int i = 0; i < 40; i++) {
             p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
         }

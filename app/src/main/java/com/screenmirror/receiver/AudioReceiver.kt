@@ -39,9 +39,24 @@ class AudioReceiver(
     private var currentPlaybackSpeed = 1.0f
 
     @Volatile
+    private var volumeGain: Float = 0.7f
+    @Volatile
     private var latestVideoPtsUs = -1L
     @Volatile
     private var latestVideoRxMonoMs = 0L
+
+    fun setVolume(gain: Float) {
+        val clamped = gain.coerceIn(0f, 1f)
+        volumeGain = clamped
+        synchronized(audioLock) {
+            try {
+                audioTrack?.setVolume(clamped)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun getVolume(): Float = volumeGain
 
     fun updateVideoPlaybackClock(videoPtsUs: Long) {
         if (videoPtsUs >= 0L) {
@@ -62,7 +77,7 @@ class AudioReceiver(
             sampleRateHz,
             channelMask,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3840 * 4)
+        ).coerceAtLeast(3840 * 8)
 
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -98,6 +113,10 @@ class AudioReceiver(
             }
             running.set(false)
             return
+        }
+        try {
+            track.setVolume(volumeGain)
+        } catch (_: Exception) {
         }
         track.play()
         synchronized(audioLock) {
@@ -380,14 +399,14 @@ class AudioReceiver(
     }
 
     companion object {
-        private const val TARGET_JITTER_MS = 30L
-        private const val TARGET_JITTER_US = 30_000L
-        private const val MAX_DRIFT_CLAMP_US = 60_000L
+        private const val TARGET_JITTER_MS = 60L
+        private const val TARGET_JITTER_US = 60_000L
+        private const val MAX_DRIFT_CLAMP_US = 140_000L
         private const val MAX_STALE_PACKET_US = 120_000L
         private const val AV_DRIFT_THRESHOLD_US = 35_000L
         private const val AV_HARD_DROP_LAG_US = 70_000L
         private const val VIDEO_CLOCK_STALE_MS = 500L
         private const val PCM_SCRATCH_BYTES = 8192
-        private const val MAX_QUEUE_FRAMES = 24
+        private const val MAX_QUEUE_FRAMES = 16
     }
 }

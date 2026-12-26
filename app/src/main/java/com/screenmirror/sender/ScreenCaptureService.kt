@@ -139,6 +139,8 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var audioMuted = false
     @Volatile
+    private var audioVolume = 0.7f
+    @Volatile
     private var useHevc = false
     @Volatile
     private var capturedContentVisible = true
@@ -266,12 +268,20 @@ class ScreenCaptureService : Service() {
             currentMuted = audioMuted
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_SET_VOLUME) {
+            if (!running.get()) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            audioVolume = intent.getFloatExtra(EXTRA_VOLUME, 0.7f).coerceIn(0f, 1f)
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_SET_PRESET) {
             if (!running.get()) {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            val preset = intent.getStringExtra(EXTRA_PRESET) ?: PRESET_AUTO_1080P
+            val preset = intent.getStringExtra(EXTRA_PRESET) ?: PRESET_BALANCED
             applyQualityPreset(preset)
             return START_NOT_STICKY
         }
@@ -349,8 +359,9 @@ class ScreenCaptureService : Service() {
             browserModeActive = browserMode
             browserStopping = false
             val requestedHevc = intent.getBooleanExtra(EXTRA_USE_HEVC, false)
-            val preset = intent.getStringExtra(EXTRA_PRESET) ?: PRESET_AUTO_1080P
+            val preset = intent.getStringExtra(EXTRA_PRESET) ?: PRESET_BALANCED
             audioMuted = intent.getBooleanExtra(EXTRA_MUTED, false)
+            audioVolume = intent.getFloatExtra(EXTRA_VOLUME, 0.7f).coerceIn(0f, 1f)
             currentMuted = audioMuted
             currentPreset = preset
             useHevc = (requestedHevc || preset == PRESET_HIGH_QUALITY)
@@ -534,7 +545,19 @@ class ScreenCaptureService : Service() {
             )
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                try {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                } catch (_: Exception) {
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                } catch (_: Exception) {
+                }
+            }
             // Emit periodic refresh frames on static screens so receiver stays fed cleanly
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_US)
             if (includeProfileLevel) {
@@ -873,6 +896,20 @@ class ScreenCaptureService : Service() {
                     while (running.get()) {
                         val read = record.read(pcmBatch, 0, pcmBatch.size)
                         if (read <= 0 || audioMuted) continue
+                        val vol = audioVolume
+                        if (vol < 0.99f) {
+                            val gain = vol * vol
+                            var i = 0
+                            while (i + 1 < read) {
+                                val lo = pcmBatch[i].toInt() and 0xFF
+                                val hi = pcmBatch[i + 1].toInt()
+                                val sample = (hi shl 8) or lo
+                                val scaled = (sample * gain).toInt().coerceIn(-32768, 32767)
+                                pcmBatch[i] = (scaled and 0xFF).toByte()
+                                pcmBatch[i + 1] = ((scaled shr 8) and 0xFF).toByte()
+                                i += 2
+                            }
+                        }
                         val ptsUs = streamPtsUs()
 
                         if (browserModeActive) {
@@ -1745,6 +1782,7 @@ class ScreenCaptureService : Service() {
         const val ACTION_START = "com.screenmirror.action.START_CAPTURE"
         const val ACTION_STOP = "com.screenmirror.action.STOP_CAPTURE"
         const val ACTION_SET_MUTED = "com.screenmirror.action.SET_MUTED"
+        const val ACTION_SET_VOLUME = "com.screenmirror.action.SET_VOLUME"
         const val ACTION_SET_PRESET = "com.screenmirror.action.SET_PRESET"
         const val ACTION_SET_RECORDING = "com.screenmirror.action.SET_RECORDING"
         const val ACTION_INPUT_EVENT = "com.screenmirror.action.INPUT_EVENT"
@@ -1768,6 +1806,7 @@ class ScreenCaptureService : Service() {
         const val EXTRA_THERMAL_STATUS = "extra_thermal_status"
         const val EXTRA_CODEC = "extra_codec"
         const val EXTRA_MUTED = "extra_muted"
+        const val EXTRA_VOLUME = "extra_volume"
         const val EXTRA_USE_HEVC = "extra_use_hevc"
         const val EXTRA_PRESET = "extra_preset"
         const val EXTRA_RECORDING = "extra_recording"
@@ -1784,7 +1823,7 @@ class ScreenCaptureService : Service() {
         var currentMuted: Boolean = false
             private set
         @Volatile
-        var currentPreset: String = PRESET_AUTO_1080P
+        var currentPreset: String = PRESET_BALANCED
             private set
         @Volatile
         var currentRecording: Boolean = false

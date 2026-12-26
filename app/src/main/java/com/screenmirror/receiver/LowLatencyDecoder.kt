@@ -52,6 +52,9 @@ class LowLatencyDecoder(
     private var pendingSwitchTarget: Boolean? = null
 
     @Volatile
+    private var latestSubmittedPtsUs = -1L
+
+    @Volatile
     var modeLabel: String = if (initialUseHevc) "HEVC Main" else "H.264 Baseline"
         private set
 
@@ -131,11 +134,16 @@ class LowLatencyDecoder(
                             }
                             return
                         }
-                        // Render immediately with 0 presentation delay for minimal glass-to-glass latency
+                        val stale = latestSubmittedPtsUs > 0L &&
+                            (latestSubmittedPtsUs - info.presentationTimeUs) > 50_000L
+                        // Render immediately with 0 presentation delay for minimal glass-to-glass latency;
+                        // drop stale frames (>50 ms behind latest submitted) to catch up to real-time.
                         try {
-                            mc.releaseOutputBuffer(index, true)
-                            decodedFrameCount++
-                            renderedPtsUs = info.presentationTimeUs
+                            mc.releaseOutputBuffer(index, !stale)
+                            if (!stale) {
+                                decodedFrameCount++
+                                renderedPtsUs = info.presentationTimeUs
+                            }
                         } catch (e: MediaCodec.CodecException) {
                             handleCodecException(e)
                         } catch (_: IllegalStateException) {
@@ -364,6 +372,11 @@ class LowLatencyDecoder(
             if (!checkOrScheduleCodecLocked(wireFlags)) return
             if (codecFlags == MediaCodec.BUFFER_FLAG_CODEC_CONFIG) {
                 lastCodecConfig = data.copyOf()
+            } else if (timestampUs > 0L) {
+                latestSubmittedPtsUs = timestampUs
+            }
+            if ((codecFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 && pendingFrames.isNotEmpty()) {
+                dropNonCriticalPendingLocked()
             }
             val mc = codec
             val freeIndex = if (mc != null) availableInputIndices.removeFirstOrNull() else null
@@ -391,6 +404,11 @@ class LowLatencyDecoder(
                 val cfg = ByteArray(slice.remaining())
                 slice.duplicate().get(cfg)
                 lastCodecConfig = cfg
+            } else if (timestampUs > 0L) {
+                latestSubmittedPtsUs = timestampUs
+            }
+            if ((codecFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 && pendingFrames.isNotEmpty()) {
+                dropNonCriticalPendingLocked()
             }
             val mc = codec
             val freeIndex = if (mc != null) availableInputIndices.removeFirstOrNull() else null
@@ -402,6 +420,17 @@ class LowLatencyDecoder(
                 enqueueBoundedLocked(QueuedNal(copy, codecFlags, timestampUs))
             }
         }
+    }
+
+    private fun dropNonCriticalPendingLocked() {
+        val kept = ArrayList<QueuedNal>(pendingFrames.size)
+        for (f in pendingFrames) {
+            if ((f.flags and (MediaCodec.BUFFER_FLAG_KEY_FRAME or MediaCodec.BUFFER_FLAG_CODEC_CONFIG)) != 0) {
+                kept.add(f)
+            }
+        }
+        pendingFrames.clear()
+        pendingFrames.addAll(kept)
     }
 
     private fun enqueueBoundedLocked(item: QueuedNal) {
@@ -579,7 +608,7 @@ class LowLatencyDecoder(
     companion object {
         private const val FLUSH_COOLDOWN_MS = 350L
         private const val RECREATE_COOLDOWN_MS = 500L
-        private const val MAX_PENDING_FRAMES = 4
+        private const val MAX_PENDING_FRAMES = 2
 
         fun supportsHardwareHevcDecoder(): Boolean {
             return try {

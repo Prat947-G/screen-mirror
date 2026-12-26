@@ -21,6 +21,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.SeekBar
 import android.widget.TextView
 import com.screenmirror.R
 import com.screenmirror.discovery.DiscoveryManager
@@ -58,6 +59,8 @@ class SenderActivity : Activity() {
     private lateinit var laserPointerPad: View
     private lateinit var btnHideLaser: Button
     private lateinit var btnMuteAudio: Button
+    private lateinit var volumeSeekBar: SeekBar
+    private lateinit var volumePercentText: TextView
     private lateinit var btnQualityPreset: Button
     private lateinit var btnStartCast: Button
     private lateinit var btnRecordCast: Button
@@ -70,8 +73,9 @@ class SenderActivity : Activity() {
     private var audioPermissionPromptPending = false
     private var isCasting = false
     private var isMuted = false
+    private var audioVolume = 0.7f
     private var isRecording = false
-    private var currentPreset = ScreenCaptureService.PRESET_HIGH_QUALITY
+    private var currentPreset = ScreenCaptureService.PRESET_BALANCED
     private var lastSelectedReceiverName: String? = null
     private var lastLaserMoveMs = 0L
     private var laserDownTimeMs = 0L
@@ -147,6 +151,8 @@ class SenderActivity : Activity() {
         laserPointerPad = findViewById(R.id.laserPointerPad)
         btnHideLaser = findViewById(R.id.btnHideLaser)
         btnMuteAudio = findViewById(R.id.btnMuteAudio)
+        volumeSeekBar = findViewById(R.id.volumeSeekBar)
+        volumePercentText = findViewById(R.id.volumePercentText)
         btnQualityPreset = findViewById(R.id.btnQualityPreset)
         btnStartCast = findViewById(R.id.btnStartCast)
         btnRecordCast = findViewById(R.id.btnRecordCast)
@@ -232,6 +238,23 @@ class SenderActivity : Activity() {
                 })
             }
         }
+        volumeSeekBar.progress = 70
+        volumePercentText.text = "70%"
+        volumeSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                audioVolume = (progress / 100f).coerceIn(0f, 1f)
+                volumePercentText.text = "$progress%"
+                if (fromUser && isCasting) {
+                    startService(Intent(this@SenderActivity, ScreenCaptureService::class.java).apply {
+                        action = ScreenCaptureService.ACTION_SET_VOLUME
+                        putExtra(ScreenCaptureService.EXTRA_VOLUME, audioVolume)
+                    })
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
         btnQualityPreset.setOnClickListener {
             currentPreset = when (currentPreset) {
                 ScreenCaptureService.PRESET_HIGH_QUALITY,
@@ -667,6 +690,7 @@ class SenderActivity : Activity() {
             putExtra(ScreenCaptureService.EXTRA_BROWSER_MODE, true)
             putExtra(ScreenCaptureService.EXTRA_PRESET, currentPreset)
             putExtra(ScreenCaptureService.EXTRA_MUTED, isMuted)
+            putExtra(ScreenCaptureService.EXTRA_VOLUME, audioVolume)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -762,6 +786,7 @@ class SenderActivity : Activity() {
                 putExtra(ScreenCaptureService.EXTRA_USE_HEVC, useHevc)
                 putExtra(ScreenCaptureService.EXTRA_PRESET, currentPreset)
                 putExtra(ScreenCaptureService.EXTRA_MUTED, isMuted)
+                putExtra(ScreenCaptureService.EXTRA_VOLUME, audioVolume)
                 putExtra(ScreenCaptureService.EXTRA_RECORDING, isRecording)
                 putExtra(ScreenCaptureService.EXTRA_BROWSER_MODE, browserMode)
             }

@@ -1,7 +1,9 @@
 package com.screenmirror.receiver
 
 import android.app.Activity
+import android.content.Context
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -35,6 +37,7 @@ import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /**
  * TV Receiver Activity designed for Android TV / Google TV boxes:
@@ -76,6 +79,8 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
     private var audioReceiver: AudioReceiver? = null
     private var hudVisible = false
     private var fitMode = true
+    private var tvVolume = 0.7f
+    private var preMuteVolume = 0.7f
     private var includePinInQr = true
     private var lastQrPayload: String? = null
     private var currentQrBitmap: Bitmap? = null
@@ -167,6 +172,13 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        tvVolume = getSharedPreferences(PREFS_TV_RECEIVER, Context.MODE_PRIVATE)
+            .getFloat(KEY_TV_VOLUME, 0.7f)
+            .coerceIn(0f, 1f)
+        if (tvVolume > 0f) {
+            preMuteVolume = tvVolume
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_tv_receiver)
 
@@ -288,6 +300,30 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             findViewById<Button>(R.id.btnDisconnectTv).requestFocus()
             return true
         }
+        if (streamingActive && pairingOverlay.visibility != View.VISIBLE) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP,
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    applyTvVolume(tvVolume + 0.1f)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_DOWN,
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    applyTvVolume(tvVolume - 0.1f)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_MUTE,
+                KeyEvent.KEYCODE_MUTE -> {
+                    if (tvVolume > 0f) {
+                        preMuteVolume = tvVolume
+                        applyTvVolume(0f)
+                    } else {
+                        applyTvVolume(if (preMuteVolume > 0f) preMuteVolume else 0.7f)
+                    }
+                    return true
+                }
+            }
+        }
         return super.onKeyDown(keyCode, event)
     }
 
@@ -323,6 +359,24 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         btnToggleQrPin.setText(
             if (includePinInQr) R.string.tv_qr_with_pin else R.string.tv_qr_ip_only
         )
+    }
+
+    private fun applyTvVolume(newVolume: Float) {
+        val rounded = ((newVolume.coerceIn(0f, 1f) * 10f).roundToInt() / 10f)
+        tvVolume = rounded
+        if (rounded > 0f) {
+            preMuteVolume = rounded
+        }
+        audioReceiver?.setVolume(rounded)
+        getSharedPreferences(PREFS_TV_RECEIVER, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_TV_VOLUME, rounded)
+            .apply()
+        val pct = (rounded * 100f).roundToInt()
+        tvTelemetryHud.text = "Volume: $pct%"
+        tvTelemetryHud.visibility = View.VISIBLE
+        mainHandler.removeCallbacks(autoHideHudTask)
+        mainHandler.postDelayed(autoHideHudTask, 2500L)
     }
 
     private fun toggleHud() {
@@ -835,7 +889,9 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             synchronized(pipelineLock) {
                 if (!activityActive.get() || !surface.isValid) return false
                 val dec = LowLatencyDecoder(surface, 1920, 1080, initialUseHevc = useHevc)
-                val aud = AudioReceiver()
+                val aud = AudioReceiver().apply {
+                    setVolume(tvVolume)
+                }
                 dec.onVideoSizeChanged = { w, h ->
                     mainHandler.post { updateSurfaceAspectRatio(w, h) }
                 }
@@ -1003,5 +1059,7 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         private const val TCP_PAIR_SO_TIMEOUT_MS = 4_000
         private const val TCP_PAIR_MAX_WALL_MS = 8_000L
         private const val TCP_PAIR_MAX_FRAME_BYTES = 1280
+        private const val PREFS_TV_RECEIVER = "velicast_tv_prefs"
+        private const val KEY_TV_VOLUME = "tv_volume"
     }
 }

@@ -15,12 +15,12 @@ public final class AdaptiveController {
 
     public static final int MIN_BITRATE_BPS = 800_000;
     public static final int MAX_BITRATE_BPS = 20_000_000;
-    public static final int DEFAULT_BITRATE_BPS = 6_000_000;
+    public static final int DEFAULT_BITRATE_BPS = 5_000_000;
     public static final int STEP_UP_COOLDOWN_INTERVALS = 10;
 
     public enum QualityPreset {
         LOW_LATENCY(800_000, 12_000_000, 6_000_000, 12, 20.0, 45.0, false),
-        BALANCED(800_000, 16_000_000, 6_000_000, 8, 28.0, 60.0, false),
+        BALANCED(800_000, 10_000_000, 5_000_000, 8, 28.0, 60.0, false),
         HIGH_QUALITY(800_000, 20_000_000, 12_000_000, 8, 35.0, 75.0, true);
 
         public final int minBitrateBps;
