@@ -97,6 +97,9 @@ class ScreenCaptureService : Service() {
     private var browserBoundPort: Int = 0
     private var lastBrowserFrameNs: Long = 0L
     private var lastBrowserAdaptNs: Long = 0L
+    private var lastBrowserPixelHash: Long = 0L
+    private var hasLastBrowserPixelHash: Boolean = false
+    private var lastBrowserEmitNs: Long = 0L
     private var browserCleanTicks: Int = 0
     @Volatile
     private var browserFrameIntervalNs: Long = BROWSER_DEFAULT_INTERVAL_NS
@@ -1290,6 +1293,36 @@ class ScreenCaptureService : Service() {
         val srcBuf = plane.buffer.duplicate()
         srcBuf.clear()
 
+        val cap = srcBuf.capacity()
+        val rowStep = (height / 32).coerceAtLeast(1)
+        val colStep = (width / 32).coerceAtLeast(1)
+        var pixelHash = -3750763034362895579L
+        pixelHash = (pixelHash xor width.toLong()) * 0x100000001b3L
+        pixelHash = (pixelHash xor height.toLong()) * 0x100000001b3L
+        var r = 0
+        while (r < height) {
+            val rowOff = r * rowStride
+            var c = 0
+            while (c < width) {
+                val off = rowOff + c * pixelStride
+                if (off + 4 <= cap) {
+                    pixelHash = (pixelHash xor srcBuf.getInt(off).toLong()) * 0x100000001b3L
+                }
+                c += colStep
+            }
+            r += rowStep
+        }
+        val nowNs = System.nanoTime()
+        if (hasLastBrowserPixelHash &&
+            pixelHash == lastBrowserPixelHash &&
+            (nowNs - lastBrowserEmitNs) < BROWSER_STATIC_KEEPALIVE_NS
+        ) {
+            return
+        }
+        lastBrowserPixelHash = pixelHash
+        hasLastBrowserPixelHash = true
+        lastBrowserEmitNs = nowNs
+
         var bmp = browserBitmap
         if (bmp == null || bmp.isRecycled || bmp.width != width || bmp.height != height) {
             bmp?.recycle()
@@ -1313,7 +1346,6 @@ class ScreenCaptureService : Service() {
                 rowBuf = ByteArray(rowBytes)
                 browserRowScratch = rowBuf
             }
-            val cap = srcBuf.capacity()
             for (row in 0 until height) {
                 val rowStart = row * rowStride
                 if (rowStart >= cap) {
@@ -1606,6 +1638,9 @@ class ScreenCaptureService : Service() {
         browserRowScratch = null
         lastBrowserFrameNs = 0L
         lastBrowserAdaptNs = 0L
+        lastBrowserPixelHash = 0L
+        hasLastBrowserPixelHash = false
+        lastBrowserEmitNs = 0L
         browserCleanTicks = 0
         browserFrameIntervalNs = BROWSER_DEFAULT_INTERVAL_NS
         browserJpegQuality = BROWSER_DEFAULT_JPEG_QUALITY
@@ -1780,6 +1815,7 @@ class ScreenCaptureService : Service() {
         private const val BROWSER_MIN_JPEG_QUALITY = 68
         private const val BROWSER_DEFAULT_JPEG_QUALITY = 82
         private const val BROWSER_MAX_JPEG_QUALITY = 88
+        private const val BROWSER_STATIC_KEEPALIVE_NS = 1_000_000_000L
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_DATA_INTENT = "extra_data_intent"
         const val EXTRA_ENDPOINT = "extra_endpoint"
@@ -1788,7 +1824,7 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "screenmirror_capture"
         private const val NOTIF_ID = 1001
         private const val SYNC_REQUEST_COOLDOWN_MS = 300L
-        private const val REPEAT_PREVIOUS_FRAME_US = 1_000_000L
+        private const val REPEAT_PREVIOUS_FRAME_US = 200_000L
         private const val AUDIO_BATCH_BYTES = 3840 // 20 ms @ 48 kHz stereo PCM16
         private const val PCM_MTU_CHUNK_BYTES = 960 // 5 ms @ 48 kHz stereo PCM16 (< 1226-byte MTU)
         private const val PCM_BYTES_PER_SEC = 48_000L * 2L * 2L

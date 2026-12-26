@@ -88,7 +88,13 @@ class SenderActivity : Activity() {
                     val browserErr = intent.getStringExtra(ScreenCaptureService.EXTRA_BROWSER_ERROR)
                     syncCastingUi(active, browserUrl, browserPin, browserErr)
                     if (!active) {
-                        telemetryText.text = browserErr ?: "Stopped"
+                        if (!browserErr.isNullOrBlank()) {
+                            showUserError(browserErr)
+                        } else {
+                            telemetryText.text = "Stopped"
+                        }
+                    } else if (!browserUrl.isNullOrBlank() && !browserPin.isNullOrBlank()) {
+                        statusText.text = "Browser TV ready — open $browserUrl on TV"
                     }
                 }
                 ScreenCaptureService.ACTION_TELEMETRY -> {
@@ -111,10 +117,11 @@ class SenderActivity : Activity() {
                     val codec = intent.getStringExtra(ScreenCaptureService.EXTRA_CODEC) ?: "H.264"
                     val muted = intent.getBooleanExtra(ScreenCaptureService.EXTRA_MUTED, false)
                     val muteTag = if (muted) " | MUTED" else ""
+                    val fpsLabel = if (fps <= 2) "Idle (Static)" else "$fps fps"
                     telemetryText.text = String.format(
                         Locale.US,
-                        "RTT: %.1f ms | %dx%d @ %d fps | %d kbps | %s | FEC: %d | Thermal: %d%s",
-                        rtt, w, h, fps, kbps, codec, fec, thermal, muteTag
+                        "RTT: %.1f ms | %dx%d @ %s | %d kbps | %s | FEC: %d | Thermal: %d%s",
+                        rtt, w, h, fpsLabel, kbps, codec, fec, thermal, muteTag
                     )
                 }
             }
@@ -319,6 +326,11 @@ class SenderActivity : Activity() {
         discovery.stopDiscovery()
     }
 
+    private fun showUserError(message: String) {
+        statusText.text = message
+        telemetryText.text = message
+    }
+
     private fun updateMuteButtonUi() {
         btnMuteAudio.setText(if (isMuted) R.string.sender_unmute_audio else R.string.sender_mute_audio)
     }
@@ -462,7 +474,7 @@ class SenderActivity : Activity() {
         val rawUri = intent?.dataString ?: return
         val parsed = DiscoveryManager.parseDeepLink(rawUri)
         if (parsed == null) {
-            telemetryText.text = "Rejected invalid or non-LAN deep link"
+            showUserError("Rejected invalid or non-LAN deep link")
             return
         }
         // Populate UI only — never auto-start casting from a deep link without explicit user tap
@@ -476,7 +488,7 @@ class SenderActivity : Activity() {
     private fun scanReceivers() {
         discoveredReceivers.clear()
         listAdapter.clear()
-        statusText.text = "Scanning LAN via mDNS & Wi-Fi Direct..."
+        statusText.text = "Searching for TVs on Wi-Fi..."
 
         discovery.startDiscovery { rec ->
             runOnUiThread {
@@ -539,28 +551,27 @@ class SenderActivity : Activity() {
             }
             telemetryText.text = "Loaded sm:// link from clipboard (${parsed.asEndpoint()})."
         } else {
-            telemetryText.text =
-                "Camera permission denied — copy TV sm:// link to clipboard or enter IP:Port & PIN"
+            showUserError("Camera permission denied — copy TV sm:// link to clipboard or enter IP:Port & PIN")
         }
     }
 
     private fun requestScreenCaptureConsent() {
         val browserMode = chkBrowserTvMode.isChecked
         val rawTarget = targetInput.text.toString().trim()
-        val hasNativeTarget = rawTarget.isNotEmpty() || !browserMode
-        if (hasNativeTarget) {
+        val pin = pinInput.text.toString().trim()
+        val wantsNativePairing = !browserMode || (rawTarget.isNotEmpty() && pin.isNotEmpty())
+        if (wantsNativePairing) {
             if (!NativeEngine.isNativeLoaded) {
-                telemetryText.text = "Encrypted native transport unavailable; cannot start insecure stream"
+                showUserError("Encrypted native transport unavailable; cannot start insecure stream")
                 return
             }
             val parsed = DiscoveryManager.parseTargetEndpoint(rawTarget, isDebuggable())
             if (parsed == null) {
-                telemetryText.text = "Enter a valid LAN IPv4:port (1024-65535) or sm:// link"
+                showUserError("Enter a valid TV IP:port (or enable Browser TV Mode)")
                 return
             }
-            val pin = pinInput.text.toString().trim()
             if (!PairingAuth.isValidPinFormat(pin)) {
-                telemetryText.text = "Enter the 6-digit TV PIN (blank or 000000 rejected)"
+                showUserError("Enter the 6-digit TV PIN shown on your TV")
                 return
             }
         }
@@ -603,26 +614,28 @@ class SenderActivity : Activity() {
         }
         if (requestCode != REQ_MEDIA_PROJECTION) return
         if (resultCode != RESULT_OK || data == null) {
-            telemetryText.text = "Screen capture permission denied"
+            showUserError("Screen capture permission denied")
             return
         }
 
         val browserMode = chkBrowserTvMode.isChecked
         val rawTarget = targetInput.text.toString().trim()
-        if (rawTarget.isEmpty() && browserMode) {
+        val pin = pinInput.text.toString().trim()
+        val wantsNativePairing = !browserMode || (rawTarget.isNotEmpty() && pin.isNotEmpty())
+        if (!wantsNativePairing && browserMode) {
             startBrowserOnlyService(resultCode, data)
             return
         }
 
         val parsed = DiscoveryManager.parseTargetEndpoint(rawTarget, isDebuggable())
-        val pin = pinInput.text.toString().trim()
         if (parsed == null || !PairingAuth.isValidPinFormat(pin)) {
-            telemetryText.text = "Invalid target endpoint or PIN"
+            showUserError("Enter a valid TV IP:port and 6-digit TV PIN")
             return
         }
         if (!pairingInFlight.compareAndSet(false, true)) return
         btnStartCast.isEnabled = false
-        telemetryText.text = "Pairing (SPAKE2 + PIN) with ${parsed.asEndpoint()}..."
+        statusText.text = "Connecting to TV (${parsed.asEndpoint()})..."
+        telemetryText.text = "Connecting to TV (${parsed.asEndpoint()})..."
 
         Thread({
             performHandshakeAndStart(resultCode, data, parsed, pin, browserMode)
@@ -632,7 +645,7 @@ class SenderActivity : Activity() {
     private fun applyScannedDeepLink(raw: String) {
         val parsed = DiscoveryManager.parseDeepLink(raw)
         if (parsed == null) {
-            telemetryText.text = "Rejected invalid or non-LAN scanned QR link"
+            showUserError("Rejected invalid or non-LAN scanned QR link")
             return
         }
         targetInput.setText(parsed.asEndpoint())
@@ -662,11 +675,13 @@ class SenderActivity : Activity() {
                 startService(svcIntent)
             }
             syncCastingUi(true)
-            telemetryText.text = "Browser TV Mode starting..."
+            statusText.text = "Starting Browser TV Mode..."
+            telemetryText.text = "Starting Browser TV Mode..."
         } catch (e: Exception) {
             syncCastingUi(false)
-            telemetryText.text =
-                "Cannot start capture service while backgrounded: ${e.message ?: "start disallowed"}"
+            showUserError(
+                "Cannot start mirroring while app is in background (${e.message ?: "start disallowed"})"
+            )
         }
     }
 
@@ -766,13 +781,15 @@ class SenderActivity : Activity() {
                     }
                     saveTrustedDevice(parsed.asEndpoint(), lastSelectedReceiverName)
                     syncCastingUi(true)
-                    telemetryText.text = "Streaming (ChaCha20-Poly1305) to ${parsed.asEndpoint()}"
+                    statusText.text = "Mirroring live to ${parsed.asEndpoint()}"
+                    telemetryText.text = "Mirroring live to ${parsed.asEndpoint()}"
                 } catch (e: Exception) {
                     // Handles ForegroundServiceStartNotAllowedException (API 31+) & IllegalStateException
                     SessionKeyHandoff.take(handoffId)?.keys?.zeroizeAll()
                     syncCastingUi(false)
-                    telemetryText.text =
-                        "Cannot start capture service while backgrounded: ${e.message ?: "start disallowed"}"
+                    showUserError(
+                        "Cannot start mirroring while app is in background (${e.message ?: "start disallowed"})"
+                    )
                 }
             }
         } catch (e: AuthLockedException) {
@@ -780,23 +797,26 @@ class SenderActivity : Activity() {
             keys?.zeroizeAll()
             runOnUiThread {
                 btnStartCast.isEnabled = true
-                telemetryText.text = "TV locked out — retry in ${e.remainingSeconds}s"
+                showUserError("TV locked out — retry in ${e.remainingSeconds}s")
             }
         } catch (e: Exception) {
             hs.abort()
             keys?.zeroizeAll()
             val localIp = discovery.getLocalLanIpv4()
-            val subnetHint = if (localIp != null
-                && localIp.substringBeforeLast('.') != parsed.host.substringBeforeLast('.')
-            ) {
-                " — Different Wi-Fi subnets (phone $localIp vs TV ${parsed.host}); connect both to same Wi-Fi/band or use Browser TV Mode"
-            } else {
-                ""
+            val userMsg = when {
+                localIp != null && localIp.substringBeforeLast('.') != parsed.host.substringBeforeLast('.') ->
+                    "Phone ($localIp) and TV (${parsed.host}) are on different Wi-Fi networks. Connect both to the same Wi-Fi or use Browser TV Mode."
+                e is java.net.SocketTimeoutException || e is java.net.ConnectException ->
+                    "Could not reach TV at ${parsed.asEndpoint()}. Make sure TV Receiver Mode is open on the same Wi-Fi, or try Browser TV Mode."
+                e.message?.contains("PIN", ignoreCase = true) == true ||
+                    e.message?.contains("HMAC", ignoreCase = true) == true ->
+                    "Connection failed: TV rejected the PIN or connection timed out. Check the 6-digit PIN on your TV and try again."
+                else ->
+                    "Could not connect to TV: ${e.message ?: e.javaClass.simpleName}. Verify the TV is on the same Wi-Fi and try again."
             }
             runOnUiThread {
                 btnStartCast.isEnabled = true
-                telemetryText.text =
-                    "Pairing failed (${e.javaClass.simpleName}): ${e.message ?: "no detail"}$subnetHint"
+                showUserError(userMsg)
             }
         } finally {
             pairingInFlight.set(false)
@@ -912,6 +932,7 @@ class SenderActivity : Activity() {
             action = ScreenCaptureService.ACTION_STOP
         })
         syncCastingUi(false, null, null)
+        statusText.text = "Mirroring stopped"
         telemetryText.text = "Stopped"
     }
 

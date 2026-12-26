@@ -47,6 +47,7 @@ public final class QaEdgeCaseTest {
         run("D4_AdaptiveControllerFecRepairThresholdAndStepping", QaEdgeCaseTest::testAdaptiveControllerFecRepairThresholdAndStepping);
         run("D5_AdaptiveControllerOrientationAwareScalingAndPresetCap", QaEdgeCaseTest::testAdaptiveControllerOrientationAwareScalingAndPresetCap);
         run("D6_AdaptiveControllerQualityPresetsAnd20MbpsBounds", QaEdgeCaseTest::testAdaptiveControllerQualityPresetsAnd20MbpsBounds);
+        run("D7_AdaptiveControllerStepUpCooldownPreventsOscillation", QaEdgeCaseTest::testAdaptiveControllerStepUpCooldownPreventsOscillation);
 
         run("E1_PairingAuthLockoutExpiryAndRotation", QaEdgeCaseTest::testPairingAuthLockoutExpiryAndRotation);
         run("E2_PairingAuthReplayWindowBoundariesAndWrap", QaEdgeCaseTest::testPairingAuthReplayWindowBoundariesAndWrap);
@@ -785,6 +786,47 @@ public final class QaEdgeCaseTest {
         assertTrue(pHigh.bitrateBps == AdaptiveController.MIN_BITRATE_BPS
                 && pHigh.width == 960 && pHigh.height == 540 && pHigh.targetFps == 30,
                 "HIGH_QUALITY must still degrade to 540p30 floor under severe congestion");
+    }
+
+    private static void testAdaptiveControllerStepUpCooldownPreventsOscillation() {
+        AdaptiveController ctrl = new AdaptiveController();
+        // Ramp bitrate slightly so FPS restore threshold (3.5 Mbps) is already met
+        AdaptiveController.EncoderProfile p = ctrl.currentProfile();
+        assertTrue(p.targetFps == 60 && p.width == 1920, "must start at 1080p60");
+
+        // 1. Trigger FPS downgrade (60 -> 30) via heavy congestion
+        p = ctrl.update(100.0, 0.05, 0.0, 2, 0);
+        assertTrue(p.targetFps == 30 && p.fpsChanged, "expected FPS downgrade to 30");
+
+        // Immediate clean intervals must NOT bounce FPS back to 60 until cooldown expires
+        for (int i = 0; i < AdaptiveController.STEP_UP_COOLDOWN_INTERVALS; i++) {
+            p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+            assertTrue(p.targetFps == 30,
+                    "FPS bounced back up prematurely at cooldown interval " + (i + 1));
+        }
+        // Next clean interval after cooldown expires restores 60 FPS
+        p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+        assertTrue(p.targetFps == 60 && p.fpsChanged, "FPS must restore to 60 after cooldown expires");
+
+        // 2. Trigger resolution downgrade (1080p -> 720p) via packet loss/NACK without RTT EWMA tail:
+        // 1st heavy drops FPS->30, 2nd+3rd drop 1080p->720p
+        ctrl.update(10.0, 0.05, 0.0, 2, 0);
+        ctrl.update(10.0, 0.05, 0.0, 2, 0);
+        p = ctrl.update(10.0, 0.05, 0.0, 2, 0);
+        assertTrue(p.targetFps == 30 && p.width == 1280 && p.height == 720 && p.resolutionChanged,
+                "expected resolution downgrade to 720p30");
+
+        // Immediate clean intervals must NOT bounce FPS or resolution back up during cooldown
+        for (int i = 0; i < AdaptiveController.STEP_UP_COOLDOWN_INTERVALS; i++) {
+            p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+            assertTrue(p.targetFps == 30 && p.width == 1280,
+                    "FPS/resolution bounced prematurely at cooldown interval " + (i + 1));
+        }
+        // After cooldown expires: first restores 60 FPS, then restores 1080p
+        p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+        assertTrue(p.targetFps == 60, "expected FPS=60 after cooldown");
+        p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+        assertTrue(p.width == 1920 && p.height == 1080, "expected 1080p after cooldown");
     }
 
     // ---- Group E: PairingAuth ----

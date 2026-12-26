@@ -1001,11 +1001,12 @@ h1{font-size:18px;margin-bottom:8px;color:#38bdf8}
 p{font-size:13px;color:#94a3b8;margin-bottom:14px}
 input{width:100%;padding:10px;font-size:20px;text-align:center;letter-spacing:4px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;margin-bottom:12px}
 button{width:100%;padding:10px;font-size:15px;border:0;border-radius:8px;background:#0284c7;color:#fff;cursor:pointer}
+button:focus{outline:3px solid #38bdf8;opacity:1}
 #st{margin-top:10px;font-size:12px;color:#fbbf24;min-height:16px}
 #cv{display:none;width:100vw;height:100vh;object-fit:contain;background:#000}
-#au,#fs{display:none;position:fixed;bottom:12px;width:auto;padding:8px 12px;font-size:12px;opacity:.8}
-#fs{right:12px}
-#au{right:104px;background:#334155}
+#au,#fs{display:none;position:fixed;bottom:16px;width:auto;padding:10px 16px;font-size:14px;opacity:.92;z-index:10}
+#fs{right:16px}
+#au{right:136px;background:#334155}
 </style>
 </head>
 <body>

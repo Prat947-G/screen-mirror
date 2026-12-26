@@ -48,19 +48,20 @@
         android:paddingVertical="10dp"
         android:text="RTT: -- ms | Loss: 0% | FPS: -- | FEC: 0 | H.264"
         android:textColor="#CBD5E1"
-        android:textSize="12sp" />
+        android:textSize="12sp"
+        android:visibility="gone" />
 
     <!-- Idle / Pairing overlay card (hidden automatically once stream renders) -->
     <LinearLayout
         android:id="@+id/pairingOverlay"
-        android:layout_width="540dp"
+        android:layout_width="480dp"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
         android:background="@drawable/card_surface"
         android:gravity="center_horizontal"
         android:orientation="vertical"
-        android:paddingHorizontal="28dp"
-        android:paddingVertical="24dp">
+        android:paddingHorizontal="24dp"
+        android:paddingVertical="18dp">
 
         <LinearLayout
             android:layout_width="wrap_content"
@@ -89,22 +90,22 @@
             android:id="@+id/tvPinDisplay"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:background="@drawable/input_surface"
             android:fontFamily="monospace"
             android:letterSpacing="0.22"
             android:paddingHorizontal="24dp"
-            android:paddingVertical="8dp"
+            android:paddingVertical="6dp"
             android:text="------"
             android:textColor="#F8FAFC"
-            android:textSize="40sp"
+            android:textSize="36sp"
             android:textStyle="bold" />
 
         <ImageView
             android:id="@+id/ivPairingQr"
-            android:layout_width="180dp"
-            android:layout_height="180dp"
-            android:layout_marginTop="14dp"
+            android:layout_width="160dp"
+            android:layout_height="160dp"
+            android:layout_marginTop="10dp"
             android:background="@drawable/qr_frame"
             android:contentDescription="Pairing QR code"
             android:padding="8dp"
@@ -114,7 +115,7 @@
             android:id="@+id/tvDeepLink"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:background="@drawable/pill_status"
             android:fontFamily="monospace"
             android:paddingHorizontal="14dp"
@@ -124,42 +125,45 @@
             android:textSize="12sp" />
 
         <LinearLayout
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="14dp"
             android:orientation="horizontal">
 
             <Button
                 android:id="@+id/btnRotatePin"
-                android:layout_width="110dp"
+                android:layout_width="0dp"
                 android:layout_height="44dp"
+                android:layout_weight="1"
                 android:background="@drawable/btn_focusable"
                 android:focusable="true"
                 android:nextFocusRight="@+id/btnToggleQrPin"
                 android:text="@string/tv_rotate_pin"
                 android:textAllCaps="false"
                 android:textColor="#F8FAFC"
-                android:textSize="13sp" />
+                android:textSize="12sp" />
 
             <Button
                 android:id="@+id/btnToggleQrPin"
-                android:layout_width="118dp"
+                android:layout_width="0dp"
                 android:layout_height="44dp"
-                android:layout_marginStart="8dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1.15"
                 android:background="@drawable/btn_focusable"
                 android:focusable="true"
                 android:nextFocusLeft="@id/btnRotatePin"
                 android:nextFocusRight="@+id/btnToggleHud"
-                android:text="@string/tv_qr_ip_only"
+                android:text="@string/tv_qr_with_pin"
                 android:textAllCaps="false"
                 android:textColor="#F8FAFC"
-                android:textSize="13sp" />
+                android:textSize="12sp" />
 
             <Button
                 android:id="@+id/btnToggleHud"
-                android:layout_width="110dp"
+                android:layout_width="0dp"
                 android:layout_height="44dp"
-                android:layout_marginStart="8dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
                 android:background="@drawable/btn_focusable"
                 android:focusable="true"
                 android:nextFocusLeft="@id/btnToggleQrPin"
@@ -167,20 +171,21 @@
                 android:text="@string/tv_toggle_hud"
                 android:textAllCaps="false"
                 android:textColor="#F8FAFC"
-                android:textSize="13sp" />
+                android:textSize="12sp" />
 
             <Button
                 android:id="@+id/btnDisconnectTv"
-                android:layout_width="110dp"
+                android:layout_width="0dp"
                 android:layout_height="44dp"
-                android:layout_marginStart="8dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
                 android:background="@drawable/btn_danger_focusable"
                 android:focusable="true"
                 android:nextFocusLeft="@id/btnToggleHud"
                 android:text="@string/tv_disconnect"
                 android:textAllCaps="false"
                 android:textColor="#FCA5A5"
-                android:textSize="13sp" />
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>

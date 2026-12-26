@@ -74,7 +74,8 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
     private var decoder: LowLatencyDecoder? = null
     @Volatile
     private var audioReceiver: AudioReceiver? = null
-    private var hudVisible = true
+    private var hudVisible = false
+    private var fitMode = true
     private var includePinInQr = true
     private var lastQrPayload: String? = null
     private var currentQrBitmap: Bitmap? = null
@@ -182,6 +183,14 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
 
         discovery = DiscoveryManager(this)
         surfaceView.holder.addCallback(this)
+        surfaceView.setOnLongClickListener {
+            if (streamingActive) {
+                toggleFitMode()
+                true
+            } else {
+                false
+            }
+        }
         (surfaceView.parent as? View)?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (hasVideoDimensions) {
                 updateSurfaceAspectRatio(videoWidth, videoHeight)
@@ -192,11 +201,10 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             setOnClickListener { rotatePinAndAdvertise() }
             requestFocus()
         }
+        syncQrPinButtonLabel()
         btnToggleQrPin.setOnClickListener {
             includePinInQr = !includePinInQr
-            btnToggleQrPin.setText(
-                if (includePinInQr) R.string.tv_qr_with_pin else R.string.tv_qr_ip_only
-            )
+            syncQrPinButtonLabel()
             refreshPairingCard(currentPin)
         }
         findViewById<Button>(R.id.btnToggleHud).setOnClickListener {
@@ -268,6 +276,13 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             toggleHud()
             return true
         }
+        if ((keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
+            && streamingActive
+            && pairingOverlay.visibility != View.VISIBLE
+        ) {
+            toggleFitMode()
+            return true
+        }
         if (keyCode == KeyEvent.KEYCODE_BACK && streamingActive && pairingOverlay.visibility != View.VISIBLE) {
             pairingOverlay.visibility = View.VISIBLE
             findViewById<Button>(R.id.btnDisconnectTv).requestFocus()
@@ -304,6 +319,12 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun syncQrPinButtonLabel() {
+        btnToggleQrPin.setText(
+            if (includePinInQr) R.string.tv_qr_with_pin else R.string.tv_qr_ip_only
+        )
+    }
+
     private fun toggleHud() {
         hudVisible = !hudVisible
         tvTelemetryHud.visibility = if (hudVisible) View.VISIBLE else View.GONE
@@ -313,10 +334,25 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun toggleFitMode() {
+        fitMode = !fitMode
+        if (hasVideoDimensions) {
+            updateSurfaceAspectRatio(videoWidth, videoHeight)
+        }
+        hudVisible = true
+        tvTelemetryHud.visibility = View.VISIBLE
+        updateHud()
+        mainHandler.removeCallbacks(autoHideHudTask)
+        mainHandler.postDelayed(autoHideHudTask, 5000L)
+    }
+
     private fun resetSession() {
         streamingActive = false
         streamWarningShown = false
         hasVideoDimensions = false
+        hudVisible = false
+        mainHandler.removeCallbacks(autoHideHudTask)
+        tvTelemetryHud.visibility = View.GONE
         tvStreamBanner.visibility = View.GONE
         pairingOverlay.visibility = View.VISIBLE
         tvStatusTitle.setText(R.string.tv_waiting)
@@ -699,6 +735,8 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             mainHandler.post {
                 pairingOverlay.visibility = View.GONE
                 tvStreamBanner.visibility = View.GONE
+                hudVisible = true
+                tvTelemetryHud.visibility = View.VISIBLE
                 mainHandler.removeCallbacks(autoHideHudTask)
                 mainHandler.postDelayed(autoHideHudTask, 5000L)
             }
@@ -758,17 +796,13 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         val parentH = parent.height
         if (parentW <= 0 || parentH <= 0) return
 
-        val parentRatio = parentW.toDouble() / parentH.toDouble()
-        val videoRatio = videoW.toDouble() / videoH.toDouble()
-        val targetW: Int
-        val targetH: Int
-        if (videoRatio > parentRatio) {
-            targetW = parentW
-            targetH = (parentW / videoRatio).toInt().coerceAtLeast(1)
+        val scale = if (fitMode) {
+            minOf(parentW.toDouble() / videoW.toDouble(), parentH.toDouble() / videoH.toDouble())
         } else {
-            targetH = parentH
-            targetW = (parentH * videoRatio).toInt().coerceAtLeast(1)
+            maxOf(parentW.toDouble() / videoW.toDouble(), parentH.toDouble() / videoH.toDouble())
         }
+        val targetW = (videoW * scale).toInt().coerceAtLeast(1)
+        val targetH = (videoH * scale).toInt().coerceAtLeast(1)
         val lp = (surfaceView.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
         if (lp.width != targetW || lp.height != targetH || lp.gravity != Gravity.CENTER) {
@@ -938,14 +972,17 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             0.0
         }
 
+        val fpsLabel = if (streamingActive && fps <= 2) "Idle" else "FPS: $fps"
+        val aspectLabel = if (fitMode) "Fit" else "Fill"
         tvTelemetryHud.text = String.format(
             Locale.US,
-            "RTT: %.1f ms | Loss: %.1f%% | FPS: %d | FEC: %d | %s",
+            "RTT: %.1f ms | Loss: %.1f%% | %s | FEC: %d | %s | %s",
             snap.rttMs,
             lossPct,
-            fps,
+            fpsLabel,
             snap.fecRepairs,
-            dec.modeLabel
+            dec.modeLabel,
+            aspectLabel
         )
     }
 

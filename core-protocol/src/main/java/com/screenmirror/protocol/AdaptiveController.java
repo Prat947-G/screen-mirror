@@ -16,6 +16,7 @@ public final class AdaptiveController {
     public static final int MIN_BITRATE_BPS = 800_000;
     public static final int MAX_BITRATE_BPS = 20_000_000;
     public static final int DEFAULT_BITRATE_BPS = 6_000_000;
+    public static final int STEP_UP_COOLDOWN_INTERVALS = 10;
 
     public enum QualityPreset {
         LOW_LATENCY(800_000, 12_000_000, 6_000_000, 12, 20.0, 45.0, false),
@@ -131,6 +132,7 @@ public final class AdaptiveController {
     private int cleanIntervals = 0;
     private int congestedIntervalsAt60Fps = 0;
     private int congestedIntervalsAt30Fps = 0;
+    private int stepUpCooldownRemaining = 0;
 
     public synchronized void setQualityPreset(QualityPreset preset) {
         if (preset == null) {
@@ -143,6 +145,7 @@ public final class AdaptiveController {
         this.cleanIntervals = 0;
         this.congestedIntervalsAt60Fps = 0;
         this.congestedIntervalsAt30Fps = 0;
+        this.stepUpCooldownRemaining = 0;
     }
 
     public synchronized QualityPreset getQualityPreset() {
@@ -259,12 +262,14 @@ public final class AdaptiveController {
                     targetFps = 30;
                     congestedIntervalsAt60Fps = 0;
                     congestedIntervalsAt30Fps = 0;
+                    stepUpCooldownRemaining = STEP_UP_COOLDOWN_INTERVALS;
                 }
             } else {
                 congestedIntervalsAt30Fps++;
                 if ((congestedIntervalsAt30Fps >= 2 || severeThermal) && tierIndex > 0) {
                     tierIndex--;
                     congestedIntervalsAt30Fps = 0;
+                    stepUpCooldownRemaining = STEP_UP_COOLDOWN_INTERVALS;
                 }
             }
         } else if (mildCongestion) {
@@ -273,6 +278,7 @@ public final class AdaptiveController {
             bitrateBps = Math.max(qualityPreset.minBitrateBps, (int) (bitrateBps * 0.90));
             if (moderateThermal && targetFps > 30) {
                 targetFps = 30;
+                stepUpCooldownRemaining = STEP_UP_COOLDOWN_INTERVALS;
             }
         } else {
             // Healthy link: step bitrate up first, then restore FPS, then resolution
@@ -284,12 +290,16 @@ public final class AdaptiveController {
             int fpsRestoreMinClean = qualityPreset == QualityPreset.LOW_LATENCY ? 2 : 4;
             if (cleanIntervals >= 2 && thermalStatus <= 1) {
                 bitrateBps = Math.min(qualityPreset.maxBitrateBps, bitrateBps + 500_000);
-                if (targetFps < 60 && bitrateBps >= fpsRestoreMinBitrate && cleanIntervals >= fpsRestoreMinClean) {
+                if (stepUpCooldownRemaining > 0) {
+                    stepUpCooldownRemaining--;
+                } else if (targetFps < 60 && bitrateBps >= fpsRestoreMinBitrate && cleanIntervals >= fpsRestoreMinClean) {
                     targetFps = 60;
                 } else if (tierIndex < maxTierIndex && bitrateBps >= 5_000_000 && cleanIntervals >= 6) {
                     tierIndex++;
                     cleanIntervals = 0;
                 }
+            } else if (stepUpCooldownRemaining > 0 && thermalStatus <= 1) {
+                stepUpCooldownRemaining--;
             }
         }
 
