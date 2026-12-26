@@ -1,0 +1,18 @@
+# Gradle & Android Studio
+.gradle/
+build/
+*/build/
+local.properties
+.idea/
+*.iml
+captures/
+.cxx/
+
+# Rust NDK build artifacts
+native-core/target/
+app/src/main/jniLibs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

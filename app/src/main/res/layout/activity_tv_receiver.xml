@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black">
+
+    <!-- HWC hardware overlay SurfaceView (never TextureView) -->
+    <SurfaceView
+        android:id="@+id/tvSurfaceView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center" />
+
+    <!-- Presentation laser pointer & tap ripple overlay -->
+    <com.screenmirror.receiver.LaserPointerView
+        android:id="@+id/laserPointerView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center" />
+
+    <!-- Subtle top-left non-intrusive stream-loss watchdog banner -->
+    <TextView
+        android:id="@+id/tvStreamBanner"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="16dp"
+        android:background="#CC78350F"
+        android:padding="10dp"
+        android:text="@string/tv_stream_paused"
+        android:textColor="#FEF3C7"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <!-- Subtle top-right auto-hiding telemetry HUD -->
+    <TextView
+        android:id="@+id/tvTelemetryHud"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_margin="16dp"
+        android:background="#AA0B1120"
+        android:fontFamily="monospace"
+        android:padding="10dp"
+        android:text="RTT: -- ms | Loss: 0% | FPS: -- | FEC: 0 | H.264"
+        android:textColor="#CBD5E1"
+        android:textSize="12sp" />
+
+    <!-- Idle / Pairing overlay card (hidden automatically once stream renders) -->
+    <LinearLayout
+        android:id="@+id/pairingOverlay"
+        android:layout_width="520dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="#E60F172A"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <TextView
+            android:id="@+id/tvStatusTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/tv_waiting"
+            android:textColor="#38BDF8"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvPinDisplay"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:fontFamily="monospace"
+            android:letterSpacing="0.2"
+            android:text="------"
+            android:textColor="#F8FAFC"
+            android:textSize="40sp"
+            android:textStyle="bold" />
+
+        <ImageView
+            android:id="@+id/ivPairingQr"
+            android:layout_width="180dp"
+            android:layout_height="180dp"
+            android:layout_marginTop="12dp"
+            android:background="@android:color/white"
+            android:contentDescription="Pairing QR code"
+            android:padding="4dp"
+            android:scaleType="fitCenter" />
+
+        <TextView
+            android:id="@+id/tvDeepLink"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:fontFamily="monospace"
+            android:text="sm://0.0.0.0:53515"
+            android:textColor="#94A3B8"
+            android:textSize="13sp" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnRotatePin"
+                android:layout_width="108dp"
+                android:layout_height="44dp"
+                android:background="@drawable/btn_focusable"
+                android:focusable="true"
+                android:nextFocusRight="@+id/btnToggleQrPin"
+                android:text="@string/tv_rotate_pin"
+                android:textAllCaps="false"
+                android:textColor="#F8FAFC" />
+
+            <Button
+                android:id="@+id/btnToggleQrPin"
+                android:layout_width="116dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/btn_focusable"
+                android:focusable="true"
+                android:nextFocusLeft="@id/btnRotatePin"
+                android:nextFocusRight="@+id/btnToggleHud"
+                android:text="@string/tv_qr_ip_only"
+                android:textAllCaps="false"
+                android:textColor="#F8FAFC" />
+
+            <Button
+                android:id="@+id/btnToggleHud"
+                android:layout_width="108dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/btn_focusable"
+                android:focusable="true"
+                android:nextFocusLeft="@id/btnToggleQrPin"
+                android:nextFocusRight="@+id/btnDisconnectTv"
+                android:text="@string/tv_toggle_hud"
+                android:textAllCaps="false"
+                android:textColor="#F8FAFC" />
+
+            <Button
+                android:id="@+id/btnDisconnectTv"
+                android:layout_width="108dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/btn_focusable"
+                android:focusable="true"
+                android:nextFocusLeft="@id/btnToggleHud"
+                android:text="@string/tv_disconnect"
+                android:textAllCaps="false"
+                android:textColor="#FCA5A5" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>
