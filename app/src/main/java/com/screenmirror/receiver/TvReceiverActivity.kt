@@ -660,6 +660,10 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
                 ).encode()
                 try {
                     sendBytes(serverOk)
+                    if (!mediaPeerEndpoint.endsWith(":0")) {
+                        Thread.sleep(25L)
+                        sendBytes(serverOk)
+                    }
                 } catch (_: Throwable) {
                 }
                 pairingRunning.set(false)

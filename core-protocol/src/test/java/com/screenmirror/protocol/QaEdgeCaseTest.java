@@ -1038,11 +1038,13 @@ public final class QaEdgeCaseTest {
         txKeys.zeroizeAll();
         res.keys.zeroizeAll();
 
-        // PIN-deferred mode (0x00 || x*G) full round-trip
+        // PIN-deferred mode (0x00 || x*G) full round-trip + idempotent duplicate HELLO
         PairingAuth.SenderHandshake deferredTx = new PairingAuth.SenderHandshake();
         byte[] defHello = deferredTx.createHelloPayload(PairingAuth.CODEC_CAP_H264);
         byte[] defChal = rx.handleAuthHello("192.168.1.78:51000", defHello, PairingAuth.CODEC_CAP_H264, 6000L);
         assertTrue(defChal != null, "PIN-deferred challenge generated");
+        byte[] defChalDup = rx.handleAuthHello("192.168.1.78:51000", defHello, PairingAuth.CODEC_CAP_H264, 6002L);
+        assertTrue(Arrays.equals(defChal, defChalDup), "duplicate HELLO must return identical challenge");
         byte[] defProof = deferredTx.processChallengeAndCreateAuth(pin, defChal);
         PairingAuth.ReceiverAuthResult defRes = rx.handleClientAuthProof("192.168.1.78:51000", defProof, 6005L);
         assertTrue(defRes != null, "PIN-deferred receiver auth succeeded");

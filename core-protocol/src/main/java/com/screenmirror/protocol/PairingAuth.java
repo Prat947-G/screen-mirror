@@ -1081,8 +1081,18 @@ public final class PairingAuth {
                 ? CODEC_CAP_HEVC
                 : CODEC_CAP_H264;
 
-        PendingReceiverHandshake existing = pendingHandshakes.remove(peerKey);
+        PendingReceiverHandshake existing = pendingHandshakes.get(peerKey);
         if (existing != null) {
+            if ((nowMs - existing.createdMs) <= PENDING_HANDSHAKE_TTL_MS
+                    && MessageDigest.isEqual(existing.peerPublicEncoded, hello.publicKeyEncoded)
+                    && MessageDigest.isEqual(existing.nonceS, hello.nonce)
+                    && existing.helloHasCap == hello.hasCodecCap
+                    && existing.helloCap == hello.codecCap) {
+                return existing.challengeHasCap
+                        ? encodeAuthPubPayload(existing.nonceR, existing.ephemeralPublicEncoded, existing.negotiatedCodec)
+                        : encodeAuthPubPayload(existing.nonceR, existing.ephemeralPublicEncoded);
+            }
+            pendingHandshakes.remove(peerKey);
             existing.zeroize();
         }
         while (pendingHandshakes.size() >= MAX_PENDING_HANDSHAKES) {
