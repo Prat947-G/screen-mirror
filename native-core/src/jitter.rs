@@ -19,6 +19,7 @@ pub const TYPE_PLI_FIR: u8 = 0x05;
 pub const TYPE_PING: u8 = 0x06;
 pub const TYPE_PONG: u8 = 0x07;
 pub const TYPE_INPUT_EVENT: u8 = 0x14;
+pub const TYPE_CONTROL_VOLUME: u8 = 0x15;
 
 pub const INPUT_EVENT_PAYLOAD_SIZE: usize = 12;
 pub const INPUT_ACTION_HIDE: u8 = 0;
@@ -87,6 +88,9 @@ impl WireHeader {
             && ((payload_len as usize) != INPUT_EVENT_PAYLOAD_SIZE
                 || buf[HEADER_SIZE] > INPUT_ACTION_TAP)
         {
+            return None;
+        }
+        if pkt_type == TYPE_CONTROL_VOLUME && (payload_len != 1 || buf[HEADER_SIZE] > 100) {
             return None;
         }
         Some((

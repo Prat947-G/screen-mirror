@@ -65,6 +65,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
     private var pinBytes: ByteArray = ByteArray(0)
     private var sessionTokenBytes: ByteArray = ByteArray(0)
     private var totalFailedAttempts: Int = 0
+    private val adpcmState = IntArray(4) // [leftPred, leftIdx, rightPred, rightIdx]
 
     @Volatile
     var boundPort: Int = 0
@@ -184,7 +185,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
     }
 
     fun broadcastAudioPcm(pcm16: ByteArray, len: Int) {
-        if (!running.get() || len <= 0 || len > pcm16.size) return
+        if (!running.get() || len < 4 || len > pcm16.size) return
         var hasViewer = false
         for (viewer in viewers) {
             if (viewer.authenticated && viewer.audioEnabled && !viewer.closed.get()) {
@@ -193,14 +194,72 @@ class BrowserMirrorServer @JvmOverloads constructor(
             }
         }
         if (!hasViewer) return
-        val tagged = ByteArray(1 + len)
-        tagged[0] = FRAME_TAG_AUDIO
-        System.arraycopy(pcm16, 0, tagged, 1, len)
+        val tagged = encodeImaAdpcmStereo(pcm16, len)
         for (viewer in viewers) {
             if (viewer.authenticated && viewer.audioEnabled && !viewer.closed.get()) {
                 viewer.enqueueAudioFrame(tagged)
             }
         }
+    }
+
+    private fun encodeImaAdpcmStereo(pcm16: ByteArray, len: Int): ByteArray {
+        val frames = len / 4
+        val out = ByteArray(7 + (frames - 1))
+        out[0] = FRAME_TAG_AUDIO_ADPCM
+        val l0 = (pcm16[1].toInt() shl 8) or (pcm16[0].toInt() and 0xFF)
+        val r0 = (pcm16[3].toInt() shl 8) or (pcm16[2].toInt() and 0xFF)
+        adpcmState[0] = l0
+        adpcmState[2] = r0
+        out[1] = (l0 and 0xFF).toByte()
+        out[2] = ((l0 shr 8) and 0xFF).toByte()
+        out[3] = adpcmState[1].coerceIn(0, 88).toByte()
+        out[4] = (r0 and 0xFF).toByte()
+        out[5] = ((r0 shr 8) and 0xFF).toByte()
+        out[6] = adpcmState[3].coerceIn(0, 88).toByte()
+        var inOff = 4
+        var outOff = 7
+        for (i in 1 until frames) {
+            val lSample = (pcm16[inOff + 1].toInt() shl 8) or (pcm16[inOff].toInt() and 0xFF)
+            val rSample = (pcm16[inOff + 3].toInt() shl 8) or (pcm16[inOff + 2].toInt() and 0xFF)
+            val ln = encodeImaNibble(lSample, adpcmState, 0)
+            val rn = encodeImaNibble(rSample, adpcmState, 2)
+            out[outOff++] = ((ln and 0x0F) or ((rn and 0x0F) shl 4)).toByte()
+            inOff += 4
+        }
+        return out
+    }
+
+    private fun encodeImaNibble(sample: Int, state: IntArray, idxOffset: Int): Int {
+        var pred = state[idxOffset]
+        var index = state[idxOffset + 1]
+        val step = IMA_STEP_TABLE[index]
+        var diff = sample - pred
+        var code = 0
+        if (diff < 0) {
+            code = 8
+            diff = -diff
+        }
+        var vpdiff = step shr 3
+        if (diff >= step) {
+            code = code or 4
+            diff -= step
+            vpdiff += step
+        }
+        if (diff >= (step shr 1)) {
+            code = code or 2
+            diff -= (step shr 1)
+            vpdiff += (step shr 1)
+        }
+        if (diff >= (step shr 2)) {
+            code = code or 1
+            vpdiff += (step shr 2)
+        }
+        pred = if ((code and 8) != 0) pred - vpdiff else pred + vpdiff
+        pred = pred.coerceIn(-32768, 32767)
+        index = (index + IMA_INDEX_TABLE[code]).coerceIn(0, 88)
+        state[idxOffset] = pred
+        state[idxOffset + 1] = index
+        return code
     }
 
     fun consumeDroppedVideoFrames(): Long = droppedVideoFrames.getAndSet(0L)
@@ -1003,7 +1062,24 @@ class BrowserMirrorServer @JvmOverloads constructor(
         private const val WS_OPCODE_PONG = 0xA
         private const val FRAME_TAG_VIDEO: Byte = 0x01
         private const val FRAME_TAG_AUDIO: Byte = 0x02
+        private const val FRAME_TAG_AUDIO_ADPCM: Byte = 0x03
         private const val MAX_PENDING_AUDIO_FRAMES = 8
+
+        private val IMA_INDEX_TABLE = intArrayOf(
+            -1, -1, -1, -1, 2, 4, 6, 8,
+            -1, -1, -1, -1, 2, 4, 6, 8
+        )
+        private val IMA_STEP_TABLE = intArrayOf(
+            7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+            19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+            50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+            130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+            337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+            876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+            2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+            5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+            15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+        )
 
         // Self-contained < 6 KB HTML+JS <canvas> + Web Audio viewer using textContent-only DOM updates
         private val VIEWER_HTML = """
@@ -1075,6 +1151,26 @@ var src=actx.createBufferSource();src.buffer=ab;src.connect(actx.destination);
 var now=actx.currentTime;if(aNext<now||aNext>now+0.25)aNext=now+0.02;
 src.start(aNext);aNext+=ab.duration;
 }
+var IT=[-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8],
+ST=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+function decN(n,s){
+var p=s[0],i=s[1],st=ST[i],d=st>>3;
+if(n&4)d+=st;if(n&2)d+=(st>>1);if(n&1)d+=(st>>2);
+p=(n&8)?p-d:p+d;if(p>32767)p=32767;else if(p<-32768)p=-32768;
+i+=IT[n];if(i<0)i=0;else if(i>88)i=88;
+s[0]=p;s[1]=i;return p/32768;
+}
+function playAdpcm(buf){
+if(!aOn||!actx||buf.byteLength<8)return;
+var u=new Uint8Array(buf),dv=new DataView(buf),frames=u.length-6,
+ab=actx.createBuffer(2,frames,48000),l=ab.getChannelData(0),r=ab.getChannelData(1),
+sl=[dv.getInt16(1,true),u[3]>88?88:u[3]],sr=[dv.getInt16(4,true),u[6]>88?88:u[6]];
+l[0]=sl[0]/32768;r[0]=sr[0]/32768;
+for(var i=1,k=7;i<frames;i++,k++){var b=u[k];l[i]=decN(b&15,sl);r[i]=decN((b>>4)&15,sr);}
+var src=actx.createBufferSource();src.buffer=ab;src.connect(actx.destination);
+var now=actx.currentTime;if(aNext<now||aNext>now+0.25)aNext=now+0.02;
+src.start(aNext);aNext+=ab.duration;
+}
 function connect(){
 var proto=location.protocol==='https:'?'wss://':'ws://';
 ws=new WebSocket(proto+location.host+'/ws');
@@ -1094,6 +1190,7 @@ else if(m.type==='auth_err'){setStatus('Wrong PIN');}}catch(_){}
 var tag=new Uint8Array(e.data,0,1)[0];
 if(tag===1){drawBlob(new Blob([e.data.slice(1)],{type:'image/jpeg'}));}
 else if(tag===2){playPcm(e.data);}
+else if(tag===3){playAdpcm(e.data);}
 }
 };
 ws.onclose=function(e){

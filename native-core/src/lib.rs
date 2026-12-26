@@ -177,6 +177,17 @@ fn deliver_input_callback(
     });
 }
 
+fn deliver_volume_callback(vm: &JavaVM, callback: &GlobalRef, volume_pct: u8) {
+    with_attached_env(vm, |env| {
+        let _ = env.call_method(
+            callback.as_obj(),
+            "onVolumeControl",
+            "(I)V",
+            &[JValue::Int(volume_pct as jint)],
+        );
+    });
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_screenmirror_nativecore_NativeEngine_nativeInit(
     env: JNIEnv,
@@ -316,9 +327,13 @@ pub extern "system" fn Java_com_screenmirror_nativecore_NativeEngine_nativeStart
     let Ok(input_vm) = env.get_java_vm() else {
         return JNI_FALSE;
     };
+    let Ok(volume_vm) = env.get_java_vm() else {
+        return JNI_FALSE;
+    };
     let audio_cb_ref = cb_ref.clone();
     let pli_cb_ref = cb_ref.clone();
     let input_cb_ref = cb_ref.clone();
+    let volume_cb_ref = cb_ref.clone();
 
     match transport.bind_and_start(
         &bind_rust,
@@ -352,6 +367,9 @@ pub extern "system" fn Java_com_screenmirror_nativecore_NativeEngine_nativeStart
         },
         move |action, norm_x, norm_y| {
             deliver_input_callback(&input_vm, &input_cb_ref, action, norm_x, norm_y);
+        },
+        move |volume_pct| {
+            deliver_volume_callback(&volume_vm, &volume_cb_ref, volume_pct);
         },
     ) {
         Ok(()) => JNI_TRUE,
@@ -438,6 +456,23 @@ pub extern "system" fn Java_com_screenmirror_nativecore_NativeEngine_nativeSendI
         return JNI_FALSE;
     };
     match transport.send_input_event(action as u8, norm_x as u16, norm_y as u16) {
+        Ok(()) => JNI_TRUE,
+        Err(_) => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_screenmirror_nativecore_NativeEngine_nativeSendControlVolume(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    volume_pct: jint,
+) -> jboolean {
+    let Some(transport) = get_transport(handle) else {
+        return JNI_FALSE;
+    };
+    let clamped = volume_pct.clamp(0, 100) as u8;
+    match transport.send_control_volume(clamped) {
         Ok(()) => JNI_TRUE,
         Err(_) => JNI_FALSE,
     }

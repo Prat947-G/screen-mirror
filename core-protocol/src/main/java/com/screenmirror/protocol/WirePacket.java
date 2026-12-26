@@ -59,6 +59,7 @@ public final class WirePacket {
     public static final int TYPE_AUTH_OK = 0x0A;
     public static final int TYPE_AUTH_LOCKED = 0x13;
     public static final int TYPE_INPUT_EVENT = 0x14;
+    public static final int TYPE_CONTROL_VOLUME = 0x15;
 
     public static final int INPUT_EVENT_PAYLOAD_SIZE = 12;
     public static final int INPUT_ACTION_HIDE = 0;
@@ -124,6 +125,10 @@ public final class WirePacket {
                 && (payload.length != INPUT_EVENT_PAYLOAD_SIZE
                         || (payload[0] & 0xFF) > INPUT_ACTION_TAP)) {
             throw new IllegalArgumentException("invalid TYPE_INPUT_EVENT payload");
+        }
+        if ((type & 0xFF) == TYPE_CONTROL_VOLUME
+                && (payload.length != 1 || (payload[0] & 0xFF) > 100)) {
+            throw new IllegalArgumentException("invalid TYPE_CONTROL_VOLUME payload");
         }
         if (fragIndex < 0 || fragIndex > 0xFFFF || fragCount < 0 || fragCount > 0xFFFF) {
             throw new IllegalArgumentException("invalid fragment index/count");
@@ -212,6 +217,9 @@ public final class WirePacket {
         }
         if (type == TYPE_INPUT_EVENT && payloadLen != INPUT_EVENT_PAYLOAD_SIZE) {
             throw new IllegalArgumentException("invalid TYPE_INPUT_EVENT payload length: " + payloadLen);
+        }
+        if (type == TYPE_CONTROL_VOLUME && payloadLen != 1) {
+            throw new IllegalArgumentException("invalid TYPE_CONTROL_VOLUME payload length: " + payloadLen);
         }
 
         byte[] payload = new byte[payloadLen];
@@ -345,5 +353,29 @@ public final class WirePacket {
         int normY = buf.getShort() & 0xFFFF;
         long timestampMs = buf.getInt() & 0xFFFFFFFFL;
         return new InputEvent(action, normX, normY, timestampMs);
+    }
+
+    /**
+     * Encodes a 1-byte volume percentage in {@code [0, 100]} for {@link #TYPE_CONTROL_VOLUME}.
+     */
+    public static byte[] encodeControlVolumePayload(int volumePct) {
+        if (volumePct < 0 || volumePct > 100) {
+            throw new IllegalArgumentException("volumePct must be in [0, 100]: " + volumePct);
+        }
+        return new byte[] { (byte) volumePct };
+    }
+
+    /**
+     * Decodes a 1-byte volume percentage in {@code [0, 100]} from a {@link #TYPE_CONTROL_VOLUME} payload.
+     */
+    public static int decodeControlVolumePayload(byte[] payload) {
+        if (payload == null || payload.length != 1) {
+            throw new IllegalArgumentException("TYPE_CONTROL_VOLUME payload must be 1 byte");
+        }
+        int vol = payload[0] & 0xFF;
+        if (vol > 100) {
+            throw new IllegalArgumentException("volumePct out of range: " + vol);
+        }
+        return vol;
     }
 }

@@ -21,7 +21,8 @@ public final class AdaptiveController {
     public enum QualityPreset {
         LOW_LATENCY(800_000, 12_000_000, 6_000_000, 12, 20.0, 45.0, false),
         BALANCED(800_000, 10_000_000, 5_000_000, 8, 28.0, 60.0, false),
-        HIGH_QUALITY(800_000, 20_000_000, 12_000_000, 8, 35.0, 75.0, true);
+        HIGH_QUALITY(800_000, 20_000_000, 12_000_000, 8, 35.0, 75.0, true),
+        SHARP_TEXT(MIN_BITRATE_BPS, 8_000_000, 4_500_000, 10, 30.0, 70.0, false);
 
         public final int minBitrateBps;
         public final int maxBitrateBps;
@@ -142,6 +143,10 @@ public final class AdaptiveController {
         this.bitrateBps = Math.max(preset.minBitrateBps,
                 Math.min(preset.maxBitrateBps, preset.defaultBitrateBps));
         this.fecGroupSize = preset.baseFecGroupSize;
+        if (preset == QualityPreset.SHARP_TEXT) {
+            this.targetFps = 30;
+            this.tierIndex = this.maxTierIndex;
+        }
         this.cleanIntervals = 0;
         this.congestedIntervalsAt60Fps = 0;
         this.congestedIntervalsAt30Fps = 0;
@@ -292,7 +297,10 @@ public final class AdaptiveController {
                 bitrateBps = Math.min(qualityPreset.maxBitrateBps, bitrateBps + 500_000);
                 if (stepUpCooldownRemaining > 0) {
                     stepUpCooldownRemaining--;
-                } else if (targetFps < 60 && bitrateBps >= fpsRestoreMinBitrate && cleanIntervals >= fpsRestoreMinClean) {
+                } else if (qualityPreset != QualityPreset.SHARP_TEXT
+                        && targetFps < 60
+                        && bitrateBps >= fpsRestoreMinBitrate
+                        && cleanIntervals >= fpsRestoreMinClean) {
                     targetFps = 60;
                 } else if (tierIndex < maxTierIndex && bitrateBps >= 5_000_000 && cleanIntervals >= 6) {
                     tierIndex++;
@@ -347,6 +355,21 @@ public final class AdaptiveController {
                 return 6;
             }
             return 8;
+        }
+        if (qualityPreset == QualityPreset.SHARP_TEXT) {
+            if (safeLoss > 0.03) {
+                return 6;
+            }
+            if (safeFec > 0.05) {
+                if (fecGroupSize > 8) {
+                    return 8;
+                }
+                if (heavyCongestion || safeFec > 0.10) {
+                    return 6;
+                }
+                return 8;
+            }
+            return qualityPreset.baseFecGroupSize;
         }
         if (safeLoss > 0.03) {
             return 4;

@@ -276,7 +276,8 @@ class SenderActivity : Activity() {
         btnQualityPreset.setOnClickListener {
             currentPreset = when (currentPreset) {
                 ScreenCaptureService.PRESET_HIGH_QUALITY,
-                ScreenCaptureService.PRESET_AUTO_1080P -> ScreenCaptureService.PRESET_BALANCED
+                ScreenCaptureService.PRESET_AUTO_1080P -> ScreenCaptureService.PRESET_SHARP_TEXT
+                ScreenCaptureService.PRESET_SHARP_TEXT -> ScreenCaptureService.PRESET_BALANCED
                 ScreenCaptureService.PRESET_BALANCED,
                 ScreenCaptureService.PRESET_BALANCED_720P -> ScreenCaptureService.PRESET_LOW_LATENCY
                 ScreenCaptureService.PRESET_LOW_LATENCY -> ScreenCaptureService.PRESET_CHEAP_TV_540P
@@ -388,6 +389,7 @@ class SenderActivity : Activity() {
         btnQualityPreset.setText(
             when (currentPreset) {
                 ScreenCaptureService.PRESET_HIGH_QUALITY -> R.string.sender_preset_high_quality
+                ScreenCaptureService.PRESET_SHARP_TEXT -> R.string.sender_preset_sharp_text
                 ScreenCaptureService.PRESET_BALANCED,
                 ScreenCaptureService.PRESET_BALANCED_720P -> R.string.sender_preset_balanced
                 ScreenCaptureService.PRESET_LOW_LATENCY -> R.string.sender_preset_low_latency

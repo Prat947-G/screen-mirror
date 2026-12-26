@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex, MutexGuard,
+    Arc, Condvar, Mutex, MutexGuard,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,12 +14,26 @@ use crate::crypto::{AeadSession, AEAD_NONCE_PREFIX_BYTES, AEAD_OVERHEAD, MAX_UDP
 use crate::fec::{self, MAX_PAYLOAD_BYTES};
 use crate::jitter::{
     decode_input_event, encode_input_event, AssembledFrame, RingJitterBuffer, WireHeader,
-    FLAG_END_OF_FRAME, INPUT_EVENT_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME, PROTOCOL_VERSION,
-    TYPE_ACK_NACK, TYPE_AUDIO, TYPE_FEC_PARITY, TYPE_INPUT_EVENT, TYPE_PING, TYPE_PLI_FIR,
-    TYPE_PONG, TYPE_VIDEO,
+    FLAG_END_OF_FRAME, FLAG_KEYFRAME, INPUT_EVENT_PAYLOAD_SIZE, MAX_FRAGMENTS_PER_FRAME,
+    PROTOCOL_VERSION, TYPE_ACK_NACK, TYPE_AUDIO, TYPE_CONTROL_VOLUME, TYPE_FEC_PARITY,
+    TYPE_INPUT_EVENT, TYPE_PING, TYPE_PLI_FIR, TYPE_PONG, TYPE_VIDEO,
 };
 
 const MAX_PENDING_PINGS: usize = 16;
+const MAX_TX_QUEUE_FRAMES: usize = 2;
+
+struct PendingTxFrame {
+    frame_bytes: Vec<u8>,
+    flags: u8,
+    timestamp_us: i64,
+    fec_group_size: u8,
+}
+
+#[derive(Default)]
+struct TxQueueState {
+    frames: VecDeque<PendingTxFrame>,
+    stopped: bool,
+}
 
 #[derive(Default)]
 pub struct TelemetryCounters {
@@ -40,10 +54,12 @@ pub struct NativeTransport {
     session: Arc<Mutex<AeadSession>>,
     counters: Arc<TelemetryCounters>,
     seq_counter: Arc<AtomicU64>,
-    frame_counter: AtomicU64,
-    fec_group_counter: AtomicU64,
+    frame_counter: Arc<AtomicU64>,
+    fec_group_counter: Arc<AtomicU64>,
     start_instant: Instant,
+    tx_queue: Arc<(Mutex<TxQueueState>, Condvar)>,
     rx_thread: Mutex<Option<JoinHandle<()>>>,
+    tx_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[inline]
@@ -214,14 +230,17 @@ impl NativeTransport {
             ))),
             counters: Arc::new(TelemetryCounters::default()),
             seq_counter: Arc::new(AtomicU64::new(1)),
-            frame_counter: AtomicU64::new(1),
-            fec_group_counter: AtomicU64::new(1),
+            frame_counter: Arc::new(AtomicU64::new(1)),
+            fec_group_counter: Arc::new(AtomicU64::new(1)),
             start_instant: Instant::now(),
+            tx_queue: Arc::new((Mutex::new(TxQueueState::default()), Condvar::new())),
             rx_thread: Mutex::new(None),
+            tx_thread: Mutex::new(None),
         }
     }
 
-    pub fn bind_and_start<F, A, P, I>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_and_start<F, A, P, I, V>(
         &self,
         local_bind: &str,
         remote_peer: Option<SocketAddr>,
@@ -229,20 +248,86 @@ impl NativeTransport {
         mut on_audio: A,
         mut on_pli: P,
         mut on_input: I,
+        mut on_volume: V,
     ) -> Result<(), String>
     where
         F: FnMut(AssembledFrame) + Send + 'static,
         A: FnMut(&[u8], u8, i64) + Send + 'static,
         P: FnMut() + Send + 'static,
         I: FnMut(u8, u16, u16) + Send + 'static,
+        V: FnMut(u8) + Send + 'static,
     {
-        self.stop_rx_thread();
+        self.stop_threads();
 
         let sock = Arc::new(bind_udp_with_reuseaddr(local_bind)?);
         *lock_or_recover(&self.socket) = Some(sock);
         self.socket_gen.fetch_add(1, Ordering::Release);
         self.set_remote_peer(remote_peer);
+        {
+            let (ref lock, _) = *self.tx_queue;
+            let mut guard = lock_or_recover(lock);
+            guard.frames.clear();
+            guard.stopped = false;
+        }
         self.running.store(true, Ordering::SeqCst);
+
+        let tx_handle = {
+            let running = Arc::clone(&self.running);
+            let tx_queue = Arc::clone(&self.tx_queue);
+            let socket_ref = Arc::clone(&self.socket);
+            let peer_ref = Arc::clone(&self.peer_addr);
+            let session_ref = Arc::clone(&self.session);
+            let counters = Arc::clone(&self.counters);
+            let seq_counter = Arc::clone(&self.seq_counter);
+            let frame_counter = Arc::clone(&self.frame_counter);
+            let fec_group_counter = Arc::clone(&self.fec_group_counter);
+            thread::Builder::new()
+                .name("sm-tx".into())
+                .spawn(move || {
+                    let mut scratch = [0u8; MAX_UDP_DATAGRAM];
+                    let (ref lock, ref cvar) = *tx_queue;
+                    loop {
+                        let pending = {
+                            let mut guard = lock_or_recover(lock);
+                            while guard.frames.is_empty()
+                                && !guard.stopped
+                                && running.load(Ordering::Acquire)
+                            {
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if guard.stopped || !running.load(Ordering::Acquire) {
+                                break;
+                            }
+                            guard.frames.pop_front()
+                        };
+                        let Some(frame) = pending else {
+                            continue;
+                        };
+                        let Some(peer) = *lock_or_recover(&peer_ref) else {
+                            continue;
+                        };
+                        let Some(sock) = lock_or_recover(&socket_ref).as_ref().map(Arc::clone) else {
+                            continue;
+                        };
+                        transmit_video_frame(
+                            &sock,
+                            peer,
+                            &session_ref,
+                            &counters,
+                            &seq_counter,
+                            &frame_counter,
+                            &fec_group_counter,
+                            &mut scratch,
+                            &frame.frame_bytes,
+                            frame.flags,
+                            frame.timestamp_us,
+                            frame.fec_group_size,
+                        );
+                    }
+                })
+                .map_err(|e| format!("failed to spawn sm-tx thread: {e}"))?
+        };
+        *lock_or_recover(&self.tx_thread) = Some(tx_handle);
 
         let running = Arc::clone(&self.running);
         let socket_ref = Arc::clone(&self.socket);
@@ -361,6 +446,11 @@ impl NativeTransport {
                             TYPE_INPUT_EVENT => {
                                 if let Some((action, norm_x, norm_y)) = decode_input_event(payload) {
                                     on_input(action, norm_x, norm_y);
+                                }
+                            }
+                            TYPE_CONTROL_VOLUME => {
+                                if payload.len() == 1 && payload[0] <= 100 {
+                                    on_volume(payload[0]);
                                 }
                             }
                             _ => {
@@ -576,6 +666,38 @@ impl NativeTransport {
         Ok(())
     }
 
+    /// Encrypts and transmits a 1-byte remote volume control command (`TYPE_CONTROL_VOLUME`).
+    pub fn send_control_volume(&self, volume_pct: u8) -> Result<(), String> {
+        let peer = (*lock_or_recover(&self.peer_addr)).ok_or("no remote peer")?;
+        let sock = lock_or_recover(&self.socket)
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or("socket not bound")?;
+
+        let payload = [volume_pct.min(100)];
+        let hdr = WireHeader {
+            version: PROTOCOL_VERSION,
+            pkt_type: TYPE_CONTROL_VOLUME,
+            flags: 0,
+            fec_group_size: 0,
+            seq_num: self.seq_counter.fetch_add(1, Ordering::Relaxed) as u32,
+            frame_id: 0,
+            frag_index: 0,
+            frag_count: 1,
+            timestamp_us: now_us(&self.start_instant),
+            fec_group_id: 0,
+            payload_len: 1,
+        };
+        let mut scratch = [0u8; MAX_UDP_DATAGRAM];
+        if let Some(sealed_len) =
+            seal_packet_in_place(&self.session, &mut scratch, &hdr, &payload)
+        {
+            let _ = sock.send_to(&scratch[..sealed_len], peer);
+            self.counters.packets_tx.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Encrypts and transmits an MTU-bounded audio frame (`TYPE_AUDIO`).
     pub fn send_audio_frame(
         &self,
@@ -616,7 +738,11 @@ impl NativeTransport {
         Ok(())
     }
 
-    /// Fragments and encrypts an encoded video NAL frame and transmits with multi-group XOR-FEC parity.
+    /// Enqueues an encoded video NAL frame for non-blocking fragmentation, FEC, encryption,
+    /// and UDP transmission on the dedicated `sm-tx` background thread.
+    ///
+    /// If the 2-frame queue is already full, drops the oldest non-keyframe frame before
+    /// fragmenting/encrypting so `MediaCodec` never stalls and stale frames never accumulate.
     pub fn send_video_frame(
         &self,
         frame_bytes: &[u8],
@@ -627,89 +753,44 @@ impl NativeTransport {
         if frame_bytes.is_empty() {
             return Err("empty video frame".into());
         }
-        let peer = (*lock_or_recover(&self.peer_addr)).ok_or("no remote peer")?;
-        let sock = lock_or_recover(&self.socket)
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or("socket not bound")?;
+        if lock_or_recover(&self.peer_addr).is_none() {
+            return Err("no remote peer".into());
+        }
+        if lock_or_recover(&self.socket).is_none() {
+            return Err("socket not bound".into());
+        }
 
         let frag_count = frame_bytes.len().div_ceil(MAX_PAYLOAD_BYTES);
         if frag_count == 0 || frag_count > MAX_FRAGMENTS_PER_FRAME as usize {
             return Err("frame exceeds max fragments".into());
         }
 
-        let frame_id = self.frame_counter.fetch_add(1, Ordering::Relaxed) as u32;
-        let group_size = if fec_group_size == 0 {
-            frag_count
-        } else {
-            fec_group_size as usize
-        };
-
-        let mut scratch = [0u8; MAX_UDP_DATAGRAM];
-        let mut start_idx = 0usize;
-        while start_idx < frag_count {
-            let end_idx = frag_count.min(start_idx + group_size);
-            let group_id = (self.fec_group_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
-            let mut group_slices: Vec<&[u8]> = Vec::with_capacity(end_idx - start_idx);
-
-            for idx in start_idx..end_idx {
-                let b_start = idx * MAX_PAYLOAD_BYTES;
-                let b_end = (b_start + MAX_PAYLOAD_BYTES).min(frame_bytes.len());
-                let slice = &frame_bytes[b_start..b_end];
-                group_slices.push(slice);
-
-                let pkt_flags = if idx + 1 == frag_count {
-                    flags | FLAG_END_OF_FRAME
-                } else {
-                    flags
-                };
-                let hdr = WireHeader {
-                    version: PROTOCOL_VERSION,
-                    pkt_type: TYPE_VIDEO,
-                    flags: pkt_flags,
-                    fec_group_size,
-                    seq_num: self.seq_counter.fetch_add(1, Ordering::Relaxed) as u32,
-                    frame_id,
-                    frag_index: idx as u16,
-                    frag_count: frag_count as u16,
-                    timestamp_us,
-                    fec_group_id: group_id,
-                    payload_len: slice.len() as u16,
-                };
-                if let Some(sealed_len) =
-                    seal_packet_in_place(&self.session, &mut scratch, &hdr, slice)
+        let (ref lock, ref cvar) = *self.tx_queue;
+        {
+            let mut guard = lock_or_recover(lock);
+            if guard.stopped {
+                return Err("transport stopped".into());
+            }
+            while guard.frames.len() >= MAX_TX_QUEUE_FRAMES {
+                if let Some(pos) = guard
+                    .frames
+                    .iter()
+                    .position(|f| (f.flags & FLAG_KEYFRAME) == 0)
                 {
-                    let _ = sock.send_to(&scratch[..sealed_len], peer);
-                    self.counters.packets_tx.fetch_add(1, Ordering::Relaxed);
+                    guard.frames.remove(pos);
+                } else {
+                    guard.frames.pop_front();
                 }
+                self.counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
             }
-
-            if fec_group_size > 0 {
-                if let Some(parity) = fec::encode_parity(&group_slices) {
-                    let parity_hdr = WireHeader {
-                        version: PROTOCOL_VERSION,
-                        pkt_type: TYPE_FEC_PARITY,
-                        flags: 0,
-                        fec_group_size,
-                        seq_num: self.seq_counter.fetch_add(1, Ordering::Relaxed) as u32,
-                        frame_id,
-                        frag_index: 0,
-                        frag_count: 1,
-                        timestamp_us,
-                        fec_group_id: group_id,
-                        payload_len: parity.len() as u16,
-                    };
-                    if let Some(sealed_len) =
-                        seal_packet_in_place(&self.session, &mut scratch, &parity_hdr, &parity)
-                    {
-                        let _ = sock.send_to(&scratch[..sealed_len], peer);
-                        self.counters.packets_tx.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            start_idx = end_idx;
+            guard.frames.push_back(PendingTxFrame {
+                frame_bytes: frame_bytes.to_vec(),
+                flags,
+                timestamp_us,
+                fec_group_size,
+            });
         }
+        cvar.notify_one();
         Ok(())
     }
 
@@ -724,18 +805,199 @@ impl NativeTransport {
         ]
     }
 
-    fn stop_rx_thread(&self) {
+    fn stop_threads(&self) {
         self.running.store(false, Ordering::SeqCst);
+        {
+            let (ref lock, ref cvar) = *self.tx_queue;
+            let mut guard = lock_or_recover(lock);
+            guard.stopped = true;
+            guard.frames.clear();
+            cvar.notify_all();
+        }
+        if let Some(handle) = lock_or_recover(&self.tx_thread).take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = lock_or_recover(&self.rx_thread).take() {
             let _ = handle.join();
         }
     }
 
     pub fn stop(&self) {
-        self.stop_rx_thread();
+        self.stop_threads();
         *lock_or_recover(&self.socket) = None;
         self.socket_gen.fetch_add(1, Ordering::Release);
         *lock_or_recover(&self.peer_addr) = None;
         *lock_or_recover(&self.expected_peer_ip) = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transmit_video_frame(
+    sock: &UdpSocket,
+    peer: SocketAddr,
+    session: &Mutex<AeadSession>,
+    counters: &TelemetryCounters,
+    seq_counter: &AtomicU64,
+    frame_counter: &AtomicU64,
+    fec_group_counter: &AtomicU64,
+    scratch: &mut [u8; MAX_UDP_DATAGRAM],
+    frame_bytes: &[u8],
+    flags: u8,
+    timestamp_us: i64,
+    fec_group_size: u8,
+) {
+    let frag_count = frame_bytes.len().div_ceil(MAX_PAYLOAD_BYTES);
+    if frag_count == 0 || frag_count > MAX_FRAGMENTS_PER_FRAME as usize {
+        return;
+    }
+
+    let frame_id = frame_counter.fetch_add(1, Ordering::Relaxed) as u32;
+    let group_size = if fec_group_size == 0 {
+        frag_count
+    } else {
+        fec_group_size as usize
+    };
+
+    let mut start_idx = 0usize;
+    while start_idx < frag_count {
+        let end_idx = frag_count.min(start_idx + group_size);
+        let group_id = (fec_group_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
+        let mut group_slices: Vec<&[u8]> = Vec::with_capacity(end_idx - start_idx);
+
+        for idx in start_idx..end_idx {
+            let b_start = idx * MAX_PAYLOAD_BYTES;
+            let b_end = (b_start + MAX_PAYLOAD_BYTES).min(frame_bytes.len());
+            let slice = &frame_bytes[b_start..b_end];
+            group_slices.push(slice);
+
+            let pkt_flags = if idx + 1 == frag_count {
+                flags | FLAG_END_OF_FRAME
+            } else {
+                flags
+            };
+            let hdr = WireHeader {
+                version: PROTOCOL_VERSION,
+                pkt_type: TYPE_VIDEO,
+                flags: pkt_flags,
+                fec_group_size,
+                seq_num: seq_counter.fetch_add(1, Ordering::Relaxed) as u32,
+                frame_id,
+                frag_index: idx as u16,
+                frag_count: frag_count as u16,
+                timestamp_us,
+                fec_group_id: group_id,
+                payload_len: slice.len() as u16,
+            };
+            if let Some(sealed_len) = seal_packet_in_place(session, scratch, &hdr, slice) {
+                let _ = sock.send_to(&scratch[..sealed_len], peer);
+                counters.packets_tx.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if fec_group_size > 0 {
+            if let Some(parity) = fec::encode_parity(&group_slices) {
+                let parity_hdr = WireHeader {
+                    version: PROTOCOL_VERSION,
+                    pkt_type: TYPE_FEC_PARITY,
+                    flags: 0,
+                    fec_group_size,
+                    seq_num: seq_counter.fetch_add(1, Ordering::Relaxed) as u32,
+                    frame_id,
+                    frag_index: 0,
+                    frag_count: 1,
+                    timestamp_us,
+                    fec_group_id: group_id,
+                    payload_len: parity.len() as u16,
+                };
+                if let Some(sealed_len) =
+                    seal_packet_in_place(session, scratch, &parity_hdr, &parity)
+                {
+                    let _ = sock.send_to(&scratch[..sealed_len], peer);
+                    counters.packets_tx.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        start_idx = end_idx;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn control_volume_round_trip_and_clamp() {
+        let tx_key = [0x11u8; 32];
+        let rx_key = [0x22u8; 32];
+        let tx_pref = [1u8, 2, 3, 4];
+        let rx_pref = [5u8, 6, 7, 8];
+
+        let sender = NativeTransport::new(tx_key, rx_key, tx_pref, rx_pref);
+        let receiver = NativeTransport::new(rx_key, tx_key, rx_pref, tx_pref);
+
+        let (vol_tx, vol_rx) = mpsc::channel();
+        receiver
+            .bind_and_start(
+                "127.0.0.1:0",
+                None,
+                |_| {},
+                |_, _, _| {},
+                || {},
+                |_, _, _| {},
+                move |vol| {
+                    let _ = vol_tx.send(vol);
+                },
+            )
+            .expect("receiver bind");
+        let rx_addr = lock_or_recover(&receiver.socket)
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        sender
+            .bind_and_start(
+                "127.0.0.1:0",
+                Some(rx_addr),
+                |_| {},
+                |_, _, _| {},
+                || {},
+                |_, _, _| {},
+                |_| {},
+            )
+            .expect("sender bind");
+
+        sender.send_control_volume(73).expect("send 73");
+        assert_eq!(vol_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 73);
+
+        sender.send_control_volume(150).expect("send clamped 100");
+        assert_eq!(vol_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 100);
+
+        sender.stop();
+        receiver.stop();
+    }
+
+    #[test]
+    fn tx_queue_drops_oldest_non_keyframe_when_full() {
+        let t = NativeTransport::new([0x33u8; 32], [0x44u8; 32], [1, 2, 3, 4], [5, 6, 7, 8]);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = sock.local_addr().unwrap();
+        *lock_or_recover(&t.socket) = Some(Arc::new(sock));
+        t.set_remote_peer(Some(peer));
+
+        // Enqueue without starting sm-tx thread so queue fills deterministically:
+        // [keyframe, delta1] -> enqueue delta2 -> drops delta1, keeps [keyframe, delta2]
+        t.send_video_frame(&[1], FLAG_KEYFRAME, 100, 0).unwrap();
+        t.send_video_frame(&[2], 0, 200, 0).unwrap();
+        t.send_video_frame(&[3], 0, 300, 0).unwrap();
+
+        let (ref lock, _) = *t.tx_queue;
+        let guard = lock_or_recover(lock);
+        assert_eq!(guard.frames.len(), 2);
+        assert_eq!(guard.frames[0].frame_bytes, vec![1]);
+        assert_eq!(guard.frames[1].frame_bytes, vec![3]);
+        assert_eq!(t.counters.dropped_frames.load(Ordering::Relaxed), 1);
     }
 }

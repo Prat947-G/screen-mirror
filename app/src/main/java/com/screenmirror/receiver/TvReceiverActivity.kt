@@ -972,6 +972,10 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
                             }
                         }
 
+                        override fun onVolumeControl(volumePct: Int) {
+                            aud.setVolume((volumePct.coerceIn(0, 100)) / 100f)
+                        }
+
                         override fun onTransportError(reason: String) {
                             mainHandler.post {
                                 tvStatusTitle.text = reason
@@ -1046,8 +1050,9 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         val aspectLabel = if (fitMode) "Fit" else "Fill"
         tvTelemetryHud.text = String.format(
             Locale.US,
-            "RTT: %.1f ms | Loss: %.1f%% | %s | FEC: %d | %s | %s",
+            "RTT: %.1f ms | Dec: %.1f ms | Loss: %.1f%% | %s | FEC: %d | %s | %s",
             snap.rttMs,
+            dec.lastDecodeMs,
             lossPct,
             fpsLabel,
             snap.fecRepairs,

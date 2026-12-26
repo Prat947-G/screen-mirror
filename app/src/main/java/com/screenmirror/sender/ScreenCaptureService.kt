@@ -55,6 +55,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 /**
  * Foreground Service for Android 14/15 compliant screen + internal audio capture.
@@ -161,6 +162,8 @@ class ScreenCaptureService : Service() {
     private var activeEncoderHeight = 0
     @Volatile
     private var activeEncoderFps = 0
+    @Volatile
+    private var encodeAvgMs = 0.0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -282,6 +285,12 @@ class ScreenCaptureService : Service() {
             }
             audioVolume = intent.getFloatExtra(EXTRA_VOLUME, 0.7f).coerceIn(0f, 1f)
             currentVolume = audioVolume
+            if (engine != null && !browserModeActive) {
+                val pct = (audioVolume * 100f).roundToInt().coerceIn(0, 100)
+                encoderHandler?.post {
+                    engine?.sendControlVolume(pct)
+                }
+            }
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_SET_PRESET) {
@@ -479,6 +488,9 @@ class ScreenCaptureService : Service() {
                 startVideoEncoderAndVirtualDisplay(
                     projection, handler, profile.width, profile.height, profile.bitrateBps, profile.targetFps
                 )
+                if (!browserModeActive) {
+                    engine?.sendControlVolume((audioVolume * 100f).roundToInt().coerceIn(0, 100))
+                }
             }
             if (validNativeTarget || browserMode) {
                 startInternalAudioCapture(projection)
@@ -546,7 +558,8 @@ class ScreenCaptureService : Service() {
         bitrateBps: Int,
         fps: Int,
         includeProfileLevel: Boolean,
-        includeLowLatency: Boolean
+        includeLowLatency: Boolean,
+        includeCbr: Boolean = true
     ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(
@@ -554,6 +567,15 @@ class ScreenCaptureService : Service() {
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             )
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            if (includeCbr) {
+                try {
+                    setInteger(
+                        MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                    )
+                } catch (_: Exception) {
+                }
+            }
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
@@ -660,6 +682,11 @@ class ScreenCaptureService : Service() {
                                     if (lastEmittedVideoPtsUs >= 0L) lastEmittedVideoPtsUs else 0L
                                 )
                             } else {
+                                if (info.presentationTimeUs > 0L) {
+                                    val nowUs = System.nanoTime() / 1000L
+                                    val encMs = ((nowUs - info.presentationTimeUs) / 1000.0).coerceIn(0.0, 500.0)
+                                    encodeAvgMs = if (encodeAvgMs == 0.0) encMs else (encodeAvgMs * 0.85 + encMs * 0.15)
+                                }
                                 if (videoPtsOffsetUs == null && info.presentationTimeUs > 0L) {
                                     val targetStart = if (lastEmittedVideoPtsUs >= 0L) {
                                         maxOf(streamPtsUs(), lastEmittedVideoPtsUs + 1L)
@@ -774,7 +801,8 @@ class ScreenCaptureService : Service() {
         val compat = buildVideoEncoderFormat(
             mime, hevc, width, height, bitrateBps, fps,
             includeProfileLevel = false,
-            includeLowLatency = false
+            includeLowLatency = false,
+            includeCbr = false
         )
         return try {
             encoder.configure(compat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -930,11 +958,12 @@ class ScreenCaptureService : Service() {
                         if (read <= 0) continue
                         val vol = audioVolume
                         val isSilent = audioMuted || vol <= 0.001f
+                        val shouldScalePcm = browserModeActive || recordingRequested || engine == null
                         if (isSilent) {
                             if (recordingRequested) {
                                 Arrays.fill(pcmBatch, 0, read, 0.toByte())
                             }
-                        } else if (vol < 0.99f) {
+                        } else if (vol < 0.99f && shouldScalePcm) {
                             val gain = vol
                             var i = 0
                             while (i + 1 < read) {
@@ -1246,6 +1275,7 @@ class ScreenCaptureService : Service() {
     private fun presetToQualityPreset(preset: String): AdaptiveController.QualityPreset {
         return when (preset) {
             PRESET_HIGH_QUALITY, PRESET_AUTO_1080P -> AdaptiveController.QualityPreset.HIGH_QUALITY
+            PRESET_SHARP_TEXT -> AdaptiveController.QualityPreset.SHARP_TEXT
             PRESET_BALANCED, PRESET_BALANCED_720P -> AdaptiveController.QualityPreset.BALANCED
             PRESET_LOW_LATENCY, PRESET_CHEAP_TV_540P -> AdaptiveController.QualityPreset.LOW_LATENCY
             else -> AdaptiveController.QualityPreset.BALANCED
@@ -1254,7 +1284,7 @@ class ScreenCaptureService : Service() {
 
     private fun opusBitrateForPreset(preset: String): Int {
         return when (preset) {
-            PRESET_HIGH_QUALITY, PRESET_AUTO_1080P -> OPUS_BITRATE_HIGH_QUALITY_BPS
+            PRESET_HIGH_QUALITY, PRESET_AUTO_1080P, PRESET_SHARP_TEXT -> OPUS_BITRATE_HIGH_QUALITY_BPS
             PRESET_LOW_LATENCY, PRESET_CHEAP_TV_540P -> OPUS_BITRATE_LOW_LATENCY_BPS
             else -> OPUS_BITRATE_BALANCED_BPS
         }
@@ -1311,6 +1341,7 @@ class ScreenCaptureService : Service() {
             putExtra(EXTRA_THERMAL_STATUS, thermal)
             putExtra(EXTRA_CODEC, if (useHevc) "HEVC" else "H.264")
             putExtra(EXTRA_MUTED, audioMuted)
+            putExtra(EXTRA_ENCODE_MS, encodeAvgMs)
         }
         sendBroadcast(intent)
     }
@@ -1998,6 +2029,7 @@ class ScreenCaptureService : Service() {
         activeEncoderWidth = 0
         activeEncoderHeight = 0
         activeEncoderFps = 0
+        encodeAvgMs = 0.0
         lastEmittedVideoPtsUs = -1L
         currentMuted = false
         currentVolume = 0.7f
@@ -2046,11 +2078,13 @@ class ScreenCaptureService : Service() {
         const val EXTRA_THERMAL_STATUS = "extra_thermal_status"
         const val EXTRA_CODEC = "extra_codec"
         const val EXTRA_MUTED = "extra_muted"
+        const val EXTRA_ENCODE_MS = "extra_encode_ms"
         const val EXTRA_VOLUME = "extra_volume"
         const val EXTRA_USE_HEVC = "extra_use_hevc"
         const val EXTRA_PRESET = "extra_preset"
         const val EXTRA_RECORDING = "extra_recording"
         const val PRESET_HIGH_QUALITY = "HIGH_QUALITY"
+        const val PRESET_SHARP_TEXT = "SHARP_TEXT"
         const val PRESET_BALANCED = "BALANCED"
         const val PRESET_LOW_LATENCY = "LOW_LATENCY"
         const val PRESET_AUTO_1080P = "AUTO_1080P"

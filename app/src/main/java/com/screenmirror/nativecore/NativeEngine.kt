@@ -40,6 +40,7 @@ class NativeEngine(
         }
         fun onPliRequested() {}
         fun onInputEvent(action: Int, normX: Int, normY: Int) {}
+        fun onVolumeControl(volumePct: Int) {}
         fun onTransportError(reason: String) {}
     }
 
@@ -84,6 +85,11 @@ class NativeEngine(
         @Suppress("unused")
         fun onInputEvent(action: Int, normX: Int, normY: Int) {
             listener.onInputEvent(action, normX, normY)
+        }
+
+        @Suppress("unused")
+        fun onVolumeControl(volumePct: Int) {
+            listener.onVolumeControl(volumePct)
         }
     }
 
@@ -194,6 +200,12 @@ class NativeEngine(
         if (handle == 0L) return false
         if (action !in 0..2 || normX !in 0..65535 || normY !in 0..65535) return false
         return nativeSendInputEvent(handle, action, normX, normY)
+    }
+
+    fun sendControlVolume(volumePct: Int): Boolean {
+        val handle = nativeHandle.get()
+        if (handle == 0L) return false
+        return nativeSendControlVolume(handle, volumePct.coerceIn(0, 100))
     }
 
     fun rebindNetwork(newLocalBind: String, remotePeer: String?): Boolean {
@@ -333,6 +345,12 @@ class NativeEngine(
             action: Int,
             normX: Int,
             normY: Int
+        ): Boolean
+
+        @JvmStatic
+        external fun nativeSendControlVolume(
+            handle: Long,
+            volumePct: Int
         ): Boolean
 
         @JvmStatic

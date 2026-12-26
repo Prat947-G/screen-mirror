@@ -28,6 +28,7 @@ public final class QaEdgeCaseTest {
         run("A4_WirePacketAuthLockedRoundTripAndBounds", QaEdgeCaseTest::testWirePacketAuthLockedRoundTripAndBounds);
         run("A5_WirePacketHevcCodecFlagRoundTrip", QaEdgeCaseTest::testWirePacketHevcCodecFlagRoundTrip);
         run("A6_WirePacketInputEventRoundTripAndBounds", QaEdgeCaseTest::testWirePacketInputEventRoundTripAndBounds);
+        run("A7_WirePacketControlVolumeRoundTripAndBounds", QaEdgeCaseTest::testWirePacketControlVolumeRoundTripAndBounds);
 
         run("B1_XorFecBoundaryGroupSizesAndZeroLengthPayloads", QaEdgeCaseTest::testXorFecBoundaryGroupSizesAndZeroLengthPayloads);
         run("B2_XorFecMalformedAndMultiLossRecoveryFailure", QaEdgeCaseTest::testXorFecMalformedAndMultiLossRecoveryFailure);
@@ -48,6 +49,7 @@ public final class QaEdgeCaseTest {
         run("D5_AdaptiveControllerOrientationAwareScalingAndPresetCap", QaEdgeCaseTest::testAdaptiveControllerOrientationAwareScalingAndPresetCap);
         run("D6_AdaptiveControllerQualityPresetsAnd20MbpsBounds", QaEdgeCaseTest::testAdaptiveControllerQualityPresetsAnd20MbpsBounds);
         run("D7_AdaptiveControllerStepUpCooldownPreventsOscillation", QaEdgeCaseTest::testAdaptiveControllerStepUpCooldownPreventsOscillation);
+        run("D8_AdaptiveControllerSharpTextPreset", QaEdgeCaseTest::testAdaptiveControllerSharpTextPreset);
 
         run("E1_PairingAuthLockoutExpiryAndRotation", QaEdgeCaseTest::testPairingAuthLockoutExpiryAndRotation);
         run("E2_PairingAuthReplayWindowBoundariesAndWrap", QaEdgeCaseTest::testPairingAuthReplayWindowBoundariesAndWrap);
@@ -1085,5 +1087,85 @@ public final class QaEdgeCaseTest {
         assertTrue(!PairingAuth.verifyPinProof(expected, firstByteDiff), "first-byte difference rejected");
         assertTrue(!PairingAuth.verifyPinProof(expected, Arrays.copyOf(expected, 31)), "31-byte truncated proof rejected");
         assertTrue(!PairingAuth.verifyPinProof(expected, Arrays.copyOf(expected, 33)), "33-byte extended proof rejected");
+    }
+
+    private static void testWirePacketControlVolumeRoundTripAndBounds() {
+        assertTrue(WirePacket.TYPE_CONTROL_VOLUME == 0x15, "TYPE_CONTROL_VOLUME must be 0x15");
+        for (int vol : new int[] { 0, 50, 100 }) {
+            byte[] payload = WirePacket.encodeControlVolumePayload(vol);
+            assertTrue(payload.length == 1, "TYPE_CONTROL_VOLUME payload must be 1 byte");
+            WirePacket pkt = new WirePacket(WirePacket.TYPE_CONTROL_VOLUME, 0, 0, 1L, 0L, 0, 1, 500L, 0, payload);
+            WirePacket dec = WirePacket.decode(pkt.encode(), 0, pkt.encodedLength());
+            assertTrue(dec.type == WirePacket.TYPE_CONTROL_VOLUME, "decoded type must be TYPE_CONTROL_VOLUME");
+            assertTrue(WirePacket.decodeControlVolumePayload(dec.payload) == vol,
+                    "volume round-trip mismatch for vol=" + vol);
+        }
+
+        assertThrows(IllegalArgumentException.class,
+                () -> WirePacket.encodeControlVolumePayload(-1),
+                "volume=-1 must be rejected");
+        assertThrows(IllegalArgumentException.class,
+                () -> WirePacket.encodeControlVolumePayload(101),
+                "volume=101 must be rejected");
+        assertThrows(IllegalArgumentException.class,
+                () -> new WirePacket(WirePacket.TYPE_CONTROL_VOLUME, 0, 0, 1L, 0L, 0, 1, 0L, 0, new byte[] { 101 }),
+                "volume=101 payload must be rejected");
+        assertThrows(IllegalArgumentException.class,
+                () -> new WirePacket(WirePacket.TYPE_CONTROL_VOLUME, 0, 0, 1L, 0L, 0, 1, 0L, 0, new byte[2]),
+                "2-byte TYPE_CONTROL_VOLUME payload must be rejected");
+
+        byte[] badLenRaw = new byte[WirePacket.HEADER_SIZE];
+        ByteBuffer bb = ByteBuffer.wrap(badLenRaw).order(ByteOrder.BIG_ENDIAN);
+        bb.put((byte) WirePacket.PROTOCOL_VERSION);
+        bb.put((byte) WirePacket.TYPE_CONTROL_VOLUME);
+        bb.put((byte) 0);
+        bb.put((byte) 0);
+        bb.putInt(1);
+        bb.putInt(0);
+        bb.putShort((short) 0);
+        bb.putShort((short) 1);
+        bb.putLong(0L);
+        bb.putShort((short) 0);
+        bb.putShort((short) 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> WirePacket.decode(badLenRaw, 0, badLenRaw.length),
+                "0-byte TYPE_CONTROL_VOLUME must be rejected on decode");
+
+        byte[] badValRaw = new WirePacket(
+                WirePacket.TYPE_CONTROL_VOLUME, 0, 0, 1L, 0L, 0, 1, 0L, 0,
+                WirePacket.encodeControlVolumePayload(42)).encode();
+        badValRaw[WirePacket.HEADER_SIZE] = (byte) 101;
+        assertThrows(IllegalArgumentException.class,
+                () -> WirePacket.decode(badValRaw, 0, badValRaw.length),
+                "volume=101 must be rejected on decode");
+    }
+
+    private static void testAdaptiveControllerSharpTextPreset() {
+        AdaptiveController ctrl = new AdaptiveController();
+        ctrl.setQualityPreset(AdaptiveController.QualityPreset.SHARP_TEXT);
+        AdaptiveController.EncoderProfile initial = ctrl.currentProfile();
+        assertTrue(initial.width == 1920 && initial.height == 1080, "SHARP_TEXT must start at 1080p");
+        assertTrue(initial.targetFps == 30, "SHARP_TEXT must target 30 fps");
+        assertTrue(initial.bitrateBps == 4_500_000, "SHARP_TEXT default bitrate must be 4_500_000");
+        assertTrue(initial.fecGroupSize == 10, "SHARP_TEXT base fecGroupSize must be 10");
+        assertTrue(!initial.preferHevc, "SHARP_TEXT must have preferHevc=false");
+
+        AdaptiveController.EncoderProfile p = initial;
+        for (int i = 0; i < 20; i++) {
+            p = ctrl.update(5.0, 0.0, 0.0, 0, 0);
+        }
+        assertTrue(p.bitrateBps == 8_000_000, "SHARP_TEXT must ramp up to 8_000_000 bps, got " + p.bitrateBps);
+        assertTrue(p.targetFps == 30, "SHARP_TEXT must stay at 30 fps, got " + p.targetFps);
+        assertTrue(p.width == 1920 && p.height == 1080, "SHARP_TEXT must stay at 1080p");
+        assertTrue(p.fecGroupSize == 10, "SHARP_TEXT clean fecGroupSize must be 10");
+
+        // Severe thermal drops 1080p30 -> 720p30, then clean recovery restores 1080p30 (never 60fps)
+        p = ctrl.update(5.0, 0.0, 0.0, 0, 3);
+        assertTrue(p.width == 1280 && p.height == 720 && p.targetFps == 30, "expected 720p30 after thermal");
+        for (int i = 0; i < 25; i++) {
+            p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+        }
+        assertTrue(p.width == 1920 && p.height == 1080 && p.targetFps == 30,
+                "SHARP_TEXT must recover to 1080p30 (prioritizing resolution over 60fps)");
     }
 }

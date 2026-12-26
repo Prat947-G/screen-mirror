@@ -62,8 +62,24 @@ class LowLatencyDecoder(
     var decodedFrameCount: Long = 0L
         private set
 
+    @Volatile
+    var lastDecodeMs: Double = 0.0
+        private set
+
+    private var decodeAvgMs: Double = 0.0
+    private val submitPtsRing = LongArray(SUBMIT_RING_SIZE)
+    private val submitNsRing = LongArray(SUBMIT_RING_SIZE)
+    private var submitRingIdx = 0
+
     fun start() {
         if (running.getAndSet(true)) return
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (_: Exception) {
+            }
+        }
 
         val thread = HandlerThread("sm-decoder").apply { start() }
         val handler = Handler(thread.looper)
@@ -136,6 +152,11 @@ class LowLatencyDecoder(
                         }
                         val stale = latestSubmittedPtsUs > 0L &&
                             (latestSubmittedPtsUs - info.presentationTimeUs) > 50_000L
+                        val decMs = consumeDecodeLatencyMsLocked(info.presentationTimeUs)
+                        if (decMs >= 0.0) {
+                            decodeAvgMs = if (decodeAvgMs == 0.0) decMs else (decodeAvgMs * 0.85 + decMs * 0.15)
+                            lastDecodeMs = decodeAvgMs
+                        }
                         // Render immediately with 0 presentation delay for minimal glass-to-glass latency;
                         // drop stale frames (>50 ms behind latest submitted) to catch up to real-time.
                         try {
@@ -466,6 +487,9 @@ class LowLatencyDecoder(
             buf.clear()
             if (item.data.size <= buf.remaining()) {
                 buf.put(item.data)
+                if (item.ptsUs > 0L && (item.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    recordSubmitTimeLocked(item.ptsUs)
+                }
                 mc.queueInputBuffer(index, 0, item.data.size, item.ptsUs, item.flags)
             } else {
                 mc.queueInputBuffer(index, 0, 0, item.ptsUs, 0)
@@ -489,6 +513,9 @@ class LowLatencyDecoder(
             buf.clear()
             if (size <= buf.remaining()) {
                 buf.put(src)
+                if (ptsUs > 0L && (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    recordSubmitTimeLocked(ptsUs)
+                }
                 mc.queueInputBuffer(index, 0, size, ptsUs, flags)
             } else {
                 mc.queueInputBuffer(index, 0, 0, ptsUs, 0)
@@ -497,6 +524,24 @@ class LowLatencyDecoder(
             handleCodecException(e)
         } catch (_: IllegalStateException) {
         }
+    }
+
+    private fun recordSubmitTimeLocked(ptsUs: Long) {
+        submitPtsRing[submitRingIdx] = ptsUs
+        submitNsRing[submitRingIdx] = System.nanoTime()
+        submitRingIdx = (submitRingIdx + 1) % SUBMIT_RING_SIZE
+    }
+
+    private fun consumeDecodeLatencyMsLocked(ptsUs: Long): Double {
+        if (ptsUs <= 0L) return -1.0
+        for (i in 0 until SUBMIT_RING_SIZE) {
+            if (submitPtsRing[i] == ptsUs) {
+                submitPtsRing[i] = 0L
+                val elapsedNs = System.nanoTime() - submitNsRing[i]
+                return (elapsedNs / 1_000_000.0).coerceIn(0.0, 500.0)
+            }
+        }
+        return -1.0
     }
 
     private fun handleCodecException(e: MediaCodec.CodecException) {
@@ -609,6 +654,7 @@ class LowLatencyDecoder(
         private const val FLUSH_COOLDOWN_MS = 350L
         private const val RECREATE_COOLDOWN_MS = 500L
         private const val MAX_PENDING_FRAMES = 2
+        private const val SUBMIT_RING_SIZE = 16
 
         fun supportsHardwareHevcDecoder(): Boolean {
             return try {

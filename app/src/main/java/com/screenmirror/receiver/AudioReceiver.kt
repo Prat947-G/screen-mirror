@@ -10,6 +10,7 @@ import android.os.Build
 import com.screenmirror.protocol.WirePacket
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
  * Low-latency Opus &amp; PCM16 audio receiver backed by {@link AudioTrack}
@@ -314,6 +315,9 @@ class AudioReceiver(
             val track = audioTrack ?: return
 
             if (!item.isOpus) {
+                if (shouldDropSilentLaggingFrame(item.data, item.data.size, item.ptsUs)) {
+                    return
+                }
                 try {
                     track.write(item.data, 0, item.data.size, AudioTrack.WRITE_BLOCKING)
                 } catch (_: IllegalStateException) {
@@ -349,7 +353,9 @@ class AudioReceiver(
                             pcmScratchBuffer = ByteArray(outInfo.size)
                         }
                         outBuf.get(pcmScratchBuffer, 0, outInfo.size)
-                        track.write(pcmScratchBuffer, 0, outInfo.size, AudioTrack.WRITE_BLOCKING)
+                        if (!shouldDropSilentLaggingFrame(pcmScratchBuffer, outInfo.size, outInfo.presentationTimeUs)) {
+                            track.write(pcmScratchBuffer, 0, outInfo.size, AudioTrack.WRITE_BLOCKING)
+                        }
                     }
                     mc.releaseOutputBuffer(outIdx, false)
                     outIdx = mc.dequeueOutputBuffer(outInfo, 0)
@@ -357,6 +363,25 @@ class AudioReceiver(
             } catch (_: IllegalStateException) {
             }
         }
+    }
+
+    private fun shouldDropSilentLaggingFrame(pcm: ByteArray, len: Int, audioPtsUs: Long): Boolean {
+        val vPts = latestVideoPtsUs
+        if (vPts < 0L || audioPtsUs <= 0L) return false
+        val nowMs = System.nanoTime() / 1_000_000L
+        if ((nowMs - latestVideoRxMonoMs) > VIDEO_CLOCK_STALE_MS) return false
+        if (abs(audioPtsUs - vPts) <= SILENCE_DRIFT_THRESHOLD_US || audioPtsUs >= vPts) return false
+        var i = 0
+        while (i + 1 < len) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = (hi shl 8) or lo
+            if (abs(sample) >= SILENCE_PEAK_THRESHOLD) {
+                return false
+            }
+            i += 2
+        }
+        return true
     }
 
     fun stopAndRelease() {
@@ -404,6 +429,8 @@ class AudioReceiver(
         private const val MAX_STALE_PACKET_US = 120_000L
         private const val AV_DRIFT_THRESHOLD_US = 35_000L
         private const val AV_HARD_DROP_LAG_US = 350_000L
+        private const val SILENCE_DRIFT_THRESHOLD_US = 120_000L
+        private const val SILENCE_PEAK_THRESHOLD = 64
         private const val VIDEO_CLOCK_STALE_MS = 500L
         private const val PCM_SCRATCH_BYTES = 8192
         private const val MAX_QUEUE_FRAMES = 16
