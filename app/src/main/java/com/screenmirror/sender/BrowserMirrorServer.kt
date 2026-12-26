@@ -28,6 +28,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Zero-dependency pure-Java LAN HTTP + RFC 6455 WebSocket bridge for non-Android
@@ -55,6 +56,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
     private val viewersLock = Any()
     private val lockoutMap = LinkedHashMap<String, IpLockout>(16, 0.75f, true)
     private val clientSemaphore = Semaphore(MAX_CONCURRENT_CLIENT_HANDLERS)
+    private val droppedVideoFrames = AtomicLong(0L)
 
     private var clientExecutor: ThreadPoolExecutor? = null
     private var serverSocket: ServerSocket? = null
@@ -171,12 +173,37 @@ class BrowserMirrorServer @JvmOverloads constructor(
 
     fun broadcastJpegFrame(jpegBytes: ByteArray) {
         if (!running.get() || jpegBytes.isEmpty()) return
+        val tagged = ByteArray(1 + jpegBytes.size)
+        tagged[0] = FRAME_TAG_VIDEO
+        System.arraycopy(jpegBytes, 0, tagged, 1, jpegBytes.size)
         for (viewer in viewers) {
             if (viewer.authenticated && !viewer.closed.get()) {
-                viewer.enqueueLatestFrame(jpegBytes)
+                viewer.enqueueLatestFrame(tagged)
             }
         }
     }
+
+    fun broadcastAudioPcm(pcm16: ByteArray, len: Int) {
+        if (!running.get() || len <= 0 || len > pcm16.size) return
+        var hasViewer = false
+        for (viewer in viewers) {
+            if (viewer.authenticated && !viewer.closed.get()) {
+                hasViewer = true
+                break
+            }
+        }
+        if (!hasViewer) return
+        val tagged = ByteArray(1 + len)
+        tagged[0] = FRAME_TAG_AUDIO
+        System.arraycopy(pcm16, 0, tagged, 1, len)
+        for (viewer in viewers) {
+            if (viewer.authenticated && !viewer.closed.get()) {
+                viewer.enqueueAudioFrame(tagged)
+            }
+        }
+    }
+
+    fun consumeDroppedVideoFrames(): Long = droppedVideoFrames.getAndSet(0L)
 
     fun stop() {
         running.set(false)
@@ -590,13 +617,28 @@ class BrowserMirrorServer @JvmOverloads constructor(
 
         private val frameLock = Object()
         private var pendingJpeg: ByteArray? = null
+        private val pendingAudio = ArrayDeque<ByteArray>(MAX_PENDING_AUDIO_FRAMES)
         private val writeLock = Any()
         private var writerThread: Thread? = null
 
-        fun enqueueLatestFrame(jpegBytes: ByteArray) {
+        fun enqueueLatestFrame(taggedJpeg: ByteArray) {
             synchronized(frameLock) {
                 if (closed.get() || !authenticated) return
-                pendingJpeg = jpegBytes
+                if (pendingJpeg != null) {
+                    droppedVideoFrames.incrementAndGet()
+                }
+                pendingJpeg = taggedJpeg
+                frameLock.notifyAll()
+            }
+        }
+
+        fun enqueueAudioFrame(taggedPcm: ByteArray) {
+            synchronized(frameLock) {
+                if (closed.get() || !authenticated) return
+                if (pendingAudio.size >= MAX_PENDING_AUDIO_FRAMES) {
+                    pendingAudio.removeFirst()
+                }
+                pendingAudio.addLast(taggedPcm)
                 frameLock.notifyAll()
             }
         }
@@ -607,16 +649,20 @@ class BrowserMirrorServer @JvmOverloads constructor(
                 writerThread = Thread({
                     while (!closed.get() && running.get()) {
                         val frame: ByteArray? = synchronized(frameLock) {
-                            while (!closed.get() && running.get() && pendingJpeg == null) {
+                            while (!closed.get() && running.get() && pendingJpeg == null && pendingAudio.isEmpty()) {
                                 try {
                                     frameLock.wait(1000L)
                                 } catch (_: InterruptedException) {
                                     return@synchronized null
                                 }
                             }
-                            val next = pendingJpeg
-                            pendingJpeg = null
-                            next
+                            if (pendingAudio.isNotEmpty()) {
+                                pendingAudio.removeFirst()
+                            } else {
+                                val next = pendingJpeg
+                                pendingJpeg = null
+                                next
+                            }
                         }
                         if (frame == null) continue
                         if (!writeWsFrame(WS_OPCODE_BINARY, frame)) {
@@ -861,6 +907,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
             val wt: Thread?
             synchronized(frameLock) {
                 pendingJpeg = null
+                pendingAudio.clear()
                 wt = writerThread
                 frameLock.notifyAll()
             }
@@ -911,8 +958,11 @@ class BrowserMirrorServer @JvmOverloads constructor(
         private const val WS_OPCODE_CLOSE = 0x8
         private const val WS_OPCODE_PING = 0x9
         private const val WS_OPCODE_PONG = 0xA
+        private const val FRAME_TAG_VIDEO: Byte = 0x01
+        private const val FRAME_TAG_AUDIO: Byte = 0x02
+        private const val MAX_PENDING_AUDIO_FRAMES = 8
 
-        // Self-contained < 3 KB HTML+JS <canvas> viewer using textContent-only DOM updates
+        // Self-contained < 6 KB HTML+JS <canvas> + Web Audio viewer using textContent-only DOM updates
         private val VIEWER_HTML = """
 <!doctype html>
 <html lang="en">
@@ -931,7 +981,9 @@ input{width:100%;padding:10px;font-size:20px;text-align:center;letter-spacing:4p
 button{width:100%;padding:10px;font-size:15px;border:0;border-radius:8px;background:#0284c7;color:#fff;cursor:pointer}
 #st{margin-top:10px;font-size:12px;color:#fbbf24;min-height:16px}
 #cv{display:none;width:100vw;height:100vh;object-fit:contain;background:#000}
-#fs{display:none;position:fixed;right:12px;bottom:12px;width:auto;padding:8px 12px;font-size:12px;opacity:.75}
+#au,#fs{display:none;position:fixed;bottom:12px;width:auto;padding:8px 12px;font-size:12px;opacity:.8}
+#fs{right:12px}
+#au{right:104px;background:#334155}
 </style>
 </head>
 <body>
@@ -944,12 +996,13 @@ button{width:100%;padding:10px;font-size:15px;border:0;border-radius:8px;backgro
 <div id="st">Connecting...</div>
 </div>
 <canvas id="cv"></canvas>
+<button id="au" type="button">Audio: OFF</button>
 <button id="fs" type="button">Fullscreen</button>
 <script>
 (function(){
 var card=document.getElementById('card'),st=document.getElementById('st'),pin=document.getElementById('pin'),
-cv=document.getElementById('cv'),ctx=cv.getContext('2d'),fs=document.getElementById('fs'),
-ws=null,tok='',busy=false,pending=null;
+cv=document.getElementById('cv'),ctx=cv.getContext('2d'),au=document.getElementById('au'),fs=document.getElementById('fs'),
+ws=null,tok='',busy=false,pending=null,actx=null,aOn=false,aNext=0;
 function setStatus(m){st.textContent=m;}
 function drawBlob(b){
 if(busy){pending=b;return;}
@@ -968,10 +1021,20 @@ if(pending){var n=pending;pending=null;drawBlob(n);}};
 im.onerror=function(){URL.revokeObjectURL(u);busy=false;};
 im.src=u;
 }}
+function playPcm(buf){
+if(!aOn||!actx||buf.byteLength<5||((buf.byteLength-1)&3)!==0)return;
+var pcm=new Int16Array(buf.slice(1)),frames=pcm.length>>1;
+if(frames<=0)return;
+var ab=actx.createBuffer(2,frames,48000),l=ab.getChannelData(0),r=ab.getChannelData(1);
+for(var i=0,j=0;i<frames;i++,j+=2){l[i]=pcm[j]/32768;r[i]=pcm[j+1]/32768;}
+var src=actx.createBufferSource();src.buffer=ab;src.connect(actx.destination);
+var now=actx.currentTime;if(aNext<now||aNext>now+0.25)aNext=now+0.02;
+src.start(aNext);aNext+=ab.duration;
+}
 function connect(){
 var proto=location.protocol==='https:'?'wss://':'ws://';
 ws=new WebSocket(proto+location.host+'/ws');
-ws.binaryType='blob';
+ws.binaryType='arraybuffer';
 ws.onopen=function(){
 setStatus(tok?'Re-authenticating...':'Connected. Enter PIN.');
 if(tok){ws.send(JSON.stringify({type:'auth',token:tok}));}
@@ -979,10 +1042,14 @@ if(tok){ws.send(JSON.stringify({type:'auth',token:tok}));}
 ws.onmessage=function(e){
 if(typeof e.data==='string'){
 try{var m=JSON.parse(e.data);
-if(m.type==='auth_ok'){tok=m.token||'';card.style.display='none';cv.style.display='block';fs.style.display='block';}
+if(m.type==='auth_ok'){tok=m.token||'';card.style.display='none';cv.style.display='block';au.style.display='block';fs.style.display='block';}
 else if(m.type==='locked'){var s=m.remainingSec||Math.ceil((m.remainingMs||0)/1000);setStatus('Locked out ('+s+'s)');}
 else if(m.type==='auth_err'){setStatus('Wrong PIN');}}catch(_){}
-}else{drawBlob(e.data);}
+}else if(e.data instanceof ArrayBuffer&&e.data.byteLength>1){
+var tag=new Uint8Array(e.data,0,1)[0];
+if(tag===1){drawBlob(new Blob([e.data.slice(1)],{type:'image/jpeg'}));}
+else if(tag===2){playPcm(e.data);}
+}
 };
 ws.onclose=function(){setStatus('Disconnected. Retrying...');setTimeout(connect,1500);};
 }
@@ -990,6 +1057,18 @@ document.getElementById('f').addEventListener('submit',function(e){
 e.preventDefault();
 if(!ws||ws.readyState!==1){setStatus('Socket not ready');return;}
 ws.send(JSON.stringify({type:'auth',pin:pin.value.trim()}));
+});
+au.addEventListener('click',function(){
+aOn=!aOn;
+if(aOn){
+var AC=window.AudioContext||window.webkitAudioContext;
+if(!actx&&AC)actx=new AC({sampleRate:48000});
+if(actx&&actx.state==='suspended')actx.resume();
+aNext=0;
+au.textContent='Audio: ON';au.style.background='#0284c7';
+}else{
+au.textContent='Audio: OFF';au.style.background='#334155';
+}
 });
 fs.addEventListener('click',function(){if(document.documentElement.requestFullscreen){document.documentElement.requestFullscreen();}});
 connect();

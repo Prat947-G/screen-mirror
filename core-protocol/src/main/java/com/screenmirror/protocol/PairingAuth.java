@@ -115,6 +115,16 @@ public final class PairingAuth {
     }
 
     /**
+     * Pre-initializes NIST P-256 SPAKE2 curve base points ({@code M} and {@code N}) off the UI
+     * thread so the first pairing handshake avoids cold-start BigInteger initialization latency.
+     */
+    public static void prewarm() {
+        if (P256Curve.M.isInfinity() || P256Curve.N.isInfinity()) {
+            throw new IllegalStateException("P256Curve prewarm failed");
+        }
+    }
+
+    /**
      * Pure-Java NIST P-256 ({@code secp256r1}) elliptic curve arithmetic using
      * Jacobian coordinates internally and constant-bit-length Montgomery ladder scalar multiplication.
      */

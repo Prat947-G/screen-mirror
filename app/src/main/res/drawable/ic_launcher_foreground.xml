@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer display screen frame (inside 66dp safe zone: x 27..81, y 31..75) -->
+    <path
+        android:fillColor="#091526"
+        android:pathData="M31,33 L77,33 A4,4 0 0,1 81,37 L81,69 A4,4 0 0,1 77,73 L31,73 A4,4 0 0,1 27,69 L27,37 A4,4 0 0,1 31,33 Z"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+
+    <!-- Sleek TV/monitor stand base -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M44,79 L64,79"
+        android:strokeColor="#94A3B8"
+        android:strokeLineCap="round"
+        android:strokeWidth="3" />
+
+    <!-- Cast origin dot (bottom-left of screen) -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M36.5,64.5 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+
+    <!-- Inner cast wave arc -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M36.5,56.5 A8,8 0 0,1 44.5,64.5"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Outer cast wave arc -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M36.5,49.5 A15,15 0 0,1 51.5,64.5"
+        android:strokeColor="#7DD3FC"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Velocity chevron / beam arrow (top-right inside screen) -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M56,42 L71,52 L56,62 L60.2,52 Z" />
+</vector>

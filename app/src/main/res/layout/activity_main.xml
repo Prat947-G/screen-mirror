@@ -1,51 +1,81 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#090D16"
-    android:gravity="center"
-    android:orientation="vertical"
-    android:padding="32dp">
+    android:background="@drawable/bg_app_gradient"
+    android:padding="24dp">
 
-    <TextView
-        android:layout_width="wrap_content"
+    <LinearLayout
+        android:layout_width="340dp"
         android:layout_height="wrap_content"
-        android:text="@string/app_name"
-        android:textColor="#F8FAFC"
-        android:textSize="32sp"
-        android:textStyle="bold" />
+        android:layout_gravity="center"
+        android:background="@drawable/card_surface"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingHorizontal="24dp"
+        android:paddingVertical="32dp">
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:layout_marginBottom="32dp"
-        android:text="@string/subtitle_lean"
-        android:textColor="#94A3B8"
-        android:textSize="15sp" />
+        <ImageView
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:contentDescription="@string/app_name"
+            android:src="@drawable/ic_launcher_foreground" />
 
-    <Button
-        android:id="@+id/btnSenderMode"
-        android:layout_width="280dp"
-        android:layout_height="56dp"
-        android:background="@drawable/btn_focusable"
-        android:focusable="true"
-        android:nextFocusDown="@+id/btnReceiverMode"
-        android:text="@string/mode_sender"
-        android:textAllCaps="false"
-        android:textColor="#F8FAFC"
-        android:textSize="16sp" />
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:letterSpacing="0.02"
+            android:text="@string/app_name"
+            android:textColor="#F8FAFC"
+            android:textSize="32sp"
+            android:textStyle="bold" />
 
-    <Button
-        android:id="@+id/btnReceiverMode"
-        android:layout_width="280dp"
-        android:layout_height="56dp"
-        android:layout_marginTop="16dp"
-        android:background="@drawable/btn_focusable"
-        android:focusable="true"
-        android:nextFocusUp="@id/btnSenderMode"
-        android:text="@string/mode_receiver"
-        android:textAllCaps="false"
-        android:textColor="#F8FAFC"
-        android:textSize="16sp" />
-</LinearLayout>
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:layout_marginBottom="28dp"
+            android:gravity="center"
+            android:text="@string/subtitle_lean"
+            android:textColor="#94A3B8"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btnSenderMode"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:background="@drawable/btn_primary"
+            android:focusable="true"
+            android:nextFocusDown="@+id/btnReceiverMode"
+            android:text="@string/mode_sender"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnReceiverMode"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/btn_focusable"
+            android:focusable="true"
+            android:nextFocusUp="@id/btnSenderMode"
+            android:text="@string/mode_receiver"
+            android:textAllCaps="false"
+            android:textColor="#F8FAFC"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:background="@drawable/pill_status"
+            android:paddingHorizontal="14dp"
+            android:paddingVertical="6dp"
+            android:text="@string/footer_capabilities"
+            android:textColor="#7DD3FC"
+            android:textSize="11sp" />
+    </LinearLayout>
+</FrameLayout>

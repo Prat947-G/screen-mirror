@@ -27,10 +27,14 @@ import com.screenmirror.discovery.DiscoveryManager
 import com.screenmirror.nativecore.NativeEngine
 import com.screenmirror.protocol.PairingAuth
 import com.screenmirror.protocol.WirePacket
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -56,6 +60,7 @@ class SenderActivity : Activity() {
     private lateinit var btnMuteAudio: Button
     private lateinit var btnQualityPreset: Button
     private lateinit var btnStartCast: Button
+    private lateinit var btnRecordCast: Button
     private lateinit var listAdapter: ArrayAdapter<String>
 
     private val discoveredReceivers = ArrayList<DiscoveryManager.DiscoveredReceiver>()
@@ -64,6 +69,7 @@ class SenderActivity : Activity() {
     private var audioPermissionPromptPending = false
     private var isCasting = false
     private var isMuted = false
+    private var isRecording = false
     private var currentPreset = ScreenCaptureService.PRESET_AUTO_1080P
     private var lastLaserMoveMs = 0L
     private var laserDownTimeMs = 0L
@@ -134,6 +140,7 @@ class SenderActivity : Activity() {
         btnMuteAudio = findViewById(R.id.btnMuteAudio)
         btnQualityPreset = findViewById(R.id.btnQualityPreset)
         btnStartCast = findViewById(R.id.btnStartCast)
+        btnRecordCast = findViewById(R.id.btnRecordCast)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             chkSingleAppCast.visibility = View.VISIBLE
@@ -218,6 +225,24 @@ class SenderActivity : Activity() {
                 requestScreenCaptureConsent()
             }
         }
+        btnRecordCast.setOnClickListener {
+            isRecording = !isRecording
+            updateRecordButtonUi()
+            if (isCasting) {
+                startService(Intent(this, ScreenCaptureService::class.java).apply {
+                    action = ScreenCaptureService.ACTION_SET_RECORDING
+                    putExtra(ScreenCaptureService.EXTRA_RECORDING, isRecording)
+                })
+            }
+        }
+
+        Thread({
+            try {
+                PairingAuth.prewarm()
+                ScreenCaptureService.supportsHardwareHevcEncoder()
+            } catch (_: Throwable) {
+            }
+        }, "sm-sender-prewarm").start()
 
         handleDeepLinkIntent(intent)
         requestRuntimePermissions()
@@ -249,8 +274,10 @@ class SenderActivity : Activity() {
         if (ScreenCaptureService.isRunning) {
             isMuted = ScreenCaptureService.currentMuted
             currentPreset = ScreenCaptureService.currentPreset
+            isRecording = ScreenCaptureService.currentRecording
             updateMuteButtonUi()
             updatePresetButtonUi()
+            updateRecordButtonUi()
         }
         if (!audioPermissionPromptPending) {
             updateAudioPermissionBanner()
@@ -271,6 +298,10 @@ class SenderActivity : Activity() {
         btnMuteAudio.setText(if (isMuted) R.string.sender_unmute_audio else R.string.sender_mute_audio)
     }
 
+    private fun updateRecordButtonUi() {
+        btnRecordCast.setText(if (isRecording) R.string.sender_stop_record else R.string.sender_record_mp4)
+    }
+
     private fun updatePresetButtonUi() {
         btnQualityPreset.setText(
             when (currentPreset) {
@@ -288,6 +319,12 @@ class SenderActivity : Activity() {
         browserErr: String? = ScreenCaptureService.currentBrowserError
     ) {
         isCasting = active
+        if (!active) {
+            isRecording = false
+        } else {
+            isRecording = ScreenCaptureService.currentRecording
+        }
+        updateRecordButtonUi()
         btnStartCast.isEnabled = true
         btnStartCast.setText(if (active) R.string.sender_stop_cast else R.string.sender_start_cast)
         laserPointerCard.visibility = if (active) View.VISIBLE else View.GONE
@@ -581,46 +618,57 @@ class SenderActivity : Activity() {
         try {
             val targetIp = InetAddress.getByName(parsed.host)
             val targetSockAddr = InetSocketAddress(targetIp, parsed.port)
-            val localPort: Int
+            val offeredCaps: Byte = if (currentPreset != ScreenCaptureService.PRESET_CHEAP_TV_540P
+                && ScreenCaptureService.supportsHardwareHevcEncoder()
+            ) {
+                (PairingAuth.CODEC_CAP_H264.toInt() or PairingAuth.CODEC_CAP_HEVC.toInt()).toByte()
+            } else {
+                PairingAuth.CODEC_CAP_H264
+            }
+            val helloRaw = WirePacket(
+                WirePacket.TYPE_AUTH_HELLO,
+                0, 0, 1L, 0L, 0, 1, 0L, 0,
+                hs.createHelloPayload(offeredCaps)
+            ).encode()
+
+            var localPort = 0
+            var udpChallenge: WirePacket? = null
             DatagramSocket(0).use { sock ->
-                sock.soTimeout = HANDSHAKE_TIMEOUT_MS
                 localPort = sock.localPort
-
-                val offeredCaps: Byte = if (currentPreset != ScreenCaptureService.PRESET_CHEAP_TV_540P
-                    && ScreenCaptureService.supportsHardwareHevcEncoder()
-                ) {
-                    (PairingAuth.CODEC_CAP_H264.toInt() or PairingAuth.CODEC_CAP_HEVC.toInt()).toByte()
-                } else {
-                    PairingAuth.CODEC_CAP_H264
-                }
-
-                val helloRaw = WirePacket(
-                    WirePacket.TYPE_AUTH_HELLO,
-                    0, 0, 1L, 0L, 0, 1, 0L, 0,
-                    hs.createHelloPayload(offeredCaps)
-                ).encode()
+                sock.soTimeout = UDP_HELLO_RETRY_MS
                 sock.send(DatagramPacket(helloRaw, helloRaw.size, targetSockAddr))
+                udpChallenge = receiveAuthPacket(sock, targetIp, parsed.port, WirePacket.TYPE_AUTH_CHALLENGE, UDP_HELLO_RETRY_MS.toLong())
 
-                val challengePkt = receiveAuthPacket(sock, targetIp, parsed.port, WirePacket.TYPE_AUTH_CHALLENGE)
-                    ?: throw IllegalStateException("Pairing challenge timed out or rejected")
-
-                val clientAuth = hs.processChallengeAndCreateAuth(pin, challengePkt.payload)
-                val authOkRaw = WirePacket(
-                    WirePacket.TYPE_AUTH_OK,
-                    PairingAuth.AUTH_ROLE_CLIENT_PROOF,
-                    0, 2L, 0L, 0, 1, 0L, 0,
-                    clientAuth
-                ).encode()
-                sock.send(DatagramPacket(authOkRaw, authOkRaw.size, targetSockAddr))
-
-                val serverOkPkt = receiveAuthPacket(sock, targetIp, parsed.port, WirePacket.TYPE_AUTH_OK)
-                    ?: throw IllegalStateException("Receiver rejected PIN or timed out")
-                if ((serverOkPkt.flags and PairingAuth.AUTH_ROLE_SERVER_OK) == 0) {
-                    throw IllegalStateException("Invalid server confirmation role")
+                if (udpChallenge == null) {
+                    // Retransmit HELLO once after 1.0s and wait another 1.0s before TCP fallback
+                    sock.send(DatagramPacket(helloRaw, helloRaw.size, targetSockAddr))
+                    udpChallenge = receiveAuthPacket(sock, targetIp, parsed.port, WirePacket.TYPE_AUTH_CHALLENGE, UDP_HELLO_RETRY_MS.toLong())
                 }
 
-                keys = hs.verifyServerOkAndFinish(serverOkPkt.payload)
-                    ?: throw IllegalStateException("Mutual HMAC verification failed")
+                if (udpChallenge != null) {
+                    sock.soTimeout = HANDSHAKE_TIMEOUT_MS.toInt()
+                    val clientAuth = hs.processChallengeAndCreateAuth(pin, udpChallenge!!.payload)
+                    val authOkRaw = WirePacket(
+                        WirePacket.TYPE_AUTH_OK,
+                        PairingAuth.AUTH_ROLE_CLIENT_PROOF,
+                        0, 2L, 0L, 0, 1, 0L, 0,
+                        clientAuth
+                    ).encode()
+                    sock.send(DatagramPacket(authOkRaw, authOkRaw.size, targetSockAddr))
+
+                    val serverOkPkt = receiveAuthPacket(sock, targetIp, parsed.port, WirePacket.TYPE_AUTH_OK, HANDSHAKE_TIMEOUT_MS)
+                        ?: throw IllegalStateException("Receiver rejected PIN or timed out")
+                    if ((serverOkPkt.flags and PairingAuth.AUTH_ROLE_SERVER_OK) == 0) {
+                        throw IllegalStateException("Invalid server confirmation role")
+                    }
+                    keys = hs.verifyServerOkAndFinish(serverOkPkt.payload)
+                        ?: throw IllegalStateException("Mutual HMAC verification failed")
+                }
+            }
+
+            if (udpChallenge == null) {
+                // Automatic TCP 53515 fallback when UDP challenge is blocked/dropped
+                keys = performTcpPairingFallback(targetSockAddr, hs, pin, helloRaw)
             }
 
             val derived = keys!!
@@ -637,6 +685,7 @@ class SenderActivity : Activity() {
                 putExtra(ScreenCaptureService.EXTRA_USE_HEVC, useHevc)
                 putExtra(ScreenCaptureService.EXTRA_PRESET, currentPreset)
                 putExtra(ScreenCaptureService.EXTRA_MUTED, isMuted)
+                putExtra(ScreenCaptureService.EXTRA_RECORDING, isRecording)
                 putExtra(ScreenCaptureService.EXTRA_BROWSER_MODE, browserMode)
             }
 
@@ -676,14 +725,77 @@ class SenderActivity : Activity() {
         }
     }
 
+    private fun performTcpPairingFallback(
+        targetSockAddr: InetSocketAddress,
+        hs: PairingAuth.SenderHandshake,
+        pin: String,
+        helloRaw: ByteArray
+    ): PairingAuth.DirectionalKeys {
+        Socket().use { tcp ->
+            tcp.tcpNoDelay = true
+            tcp.connect(targetSockAddr, TCP_CONNECT_TIMEOUT_MS)
+            tcp.soTimeout = HANDSHAKE_TIMEOUT_MS.toInt()
+            val dis = DataInputStream(BufferedInputStream(tcp.getInputStream(), 2048))
+            val dos = DataOutputStream(tcp.getOutputStream())
+
+            writeTcpFrame(dos, helloRaw)
+            val challengePkt = readTcpAuthPacket(dis, WirePacket.TYPE_AUTH_CHALLENGE)
+                ?: throw IllegalStateException("Pairing challenge timed out or rejected")
+
+            val clientAuth = hs.processChallengeAndCreateAuth(pin, challengePkt.payload)
+            val authOkRaw = WirePacket(
+                WirePacket.TYPE_AUTH_OK,
+                PairingAuth.AUTH_ROLE_CLIENT_PROOF,
+                0, 2L, 0L, 0, 1, 0L, 0,
+                clientAuth
+            ).encode()
+            writeTcpFrame(dos, authOkRaw)
+
+            val serverOkPkt = readTcpAuthPacket(dis, WirePacket.TYPE_AUTH_OK)
+                ?: throw IllegalStateException("Receiver rejected PIN or timed out")
+            if ((serverOkPkt.flags and PairingAuth.AUTH_ROLE_SERVER_OK) == 0) {
+                throw IllegalStateException("Invalid server confirmation role")
+            }
+            return hs.verifyServerOkAndFinish(serverOkPkt.payload)
+                ?: throw IllegalStateException("Mutual HMAC verification failed")
+        }
+    }
+
+    private fun writeTcpFrame(dos: DataOutputStream, bytes: ByteArray) {
+        if (bytes.size !in 1..TCP_PAIR_MAX_FRAME_BYTES) {
+            throw IllegalStateException("Pairing packet size out of bounds")
+        }
+        dos.writeShort(bytes.size)
+        dos.write(bytes)
+        dos.flush()
+    }
+
+    private fun readTcpAuthPacket(dis: DataInputStream, expectedType: Int): WirePacket? {
+        val len = dis.readUnsignedShort()
+        if (len !in 1..TCP_PAIR_MAX_FRAME_BYTES) return null
+        val raw = ByteArray(len)
+        dis.readFully(raw)
+        val pkt = WirePacket.decode(raw, 0, raw.size)
+        if (pkt.type == WirePacket.TYPE_AUTH_LOCKED) {
+            val remSec = try {
+                WirePacket.decodeAuthLockedSeconds(pkt.payload).coerceAtLeast(1L)
+            } catch (_: Exception) {
+                1L
+            }
+            throw AuthLockedException(remSec)
+        }
+        return if (pkt.type == expectedType) pkt else null
+    }
+
     private fun receiveAuthPacket(
         sock: DatagramSocket,
         expectedIp: InetAddress,
         expectedPort: Int,
-        expectedType: Int
+        expectedType: Int,
+        timeoutMs: Long
     ): WirePacket? {
         val buf = ByteArray(WirePacket.MAX_UDP_DATAGRAM)
-        val deadline = System.nanoTime() + HANDSHAKE_TIMEOUT_MS * 1_000_000L
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
             val dgram = DatagramPacket(buf, buf.size)
             try {
@@ -771,7 +883,10 @@ class SenderActivity : Activity() {
         private const val REQ_PERMISSIONS = 102
         private const val REQ_QR_SCAN = 103
         private const val REQ_QR_SCAN_EXTERNAL = 104
-        private const val HANDSHAKE_TIMEOUT_MS = 2500
+        private const val HANDSHAKE_TIMEOUT_MS = 8000L
+        private const val UDP_HELLO_RETRY_MS = 1000
+        private const val TCP_CONNECT_TIMEOUT_MS = 2000
+        private const val TCP_PAIR_MAX_FRAME_BYTES = 1280
         private const val LASER_THROTTLE_MS = 16L
     }
 }

@@ -23,11 +23,17 @@ import com.screenmirror.discovery.DiscoveryManager
 import com.screenmirror.nativecore.NativeEngine
 import com.screenmirror.protocol.PairingAuth
 import com.screenmirror.protocol.WirePacket
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -58,7 +64,9 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
     private val activityActive = AtomicBoolean(false)
     private val pipelineLock = Any()
     private var pairingSocket: DatagramSocket? = null
+    private var pairingTcpSocket: ServerSocket? = null
     private var pairingThread: Thread? = null
+    private var pairingTcpThread: Thread? = null
 
     @Volatile
     private var engine: NativeEngine? = null
@@ -173,6 +181,12 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         btnToggleQrPin = findViewById(R.id.btnToggleQrPin)
 
         discovery = DiscoveryManager(this)
+        Thread({
+            try {
+                PairingAuth.prewarm()
+            } catch (_: Throwable) {
+            }
+        }, "sm-tv-prewarm").start()
         surfaceView.holder.addCallback(this)
         (surfaceView.parent as? View)?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (hasVideoDimensions) {
@@ -197,6 +211,14 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         findViewById<Button>(R.id.btnDisconnectTv).setOnClickListener {
             resetSession()
         }
+
+        Thread({
+            try {
+                PairingAuth.prewarm()
+                tvCodecCaps
+            } catch (_: Throwable) {
+            }
+        }, "sm-tv-prewarm").start()
     }
 
     override fun onStart() {
@@ -341,6 +363,13 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
     private fun startPairingServer(surface: Surface) {
         stopPairingServer()
         pairingRunning.set(true)
+        val handoffClaimed = AtomicBoolean(false)
+        val tcpSemaphore = Semaphore(MAX_TCP_PAIR_HANDLERS)
+
+        mainHandler.post {
+            tvStatusTitle.text = "Ready to Pair (UDP+TCP:${DiscoveryManager.DEFAULT_PORT})"
+        }
+
         pairingThread = Thread({
             var sock: DatagramSocket? = null
             try {
@@ -362,93 +391,248 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
 
                     val pkt = try {
                         WirePacket.decode(dgram.data, dgram.offset, dgram.length)
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         continue
                     }
 
-                    val senderIp = dgram.address?.hostAddress ?: continue
-                    if (!DiscoveryManager.isValidLanIpv4(senderIp)) continue
+                    val senderIp = DiscoveryManager.normalizeLanIpv4(dgram.address?.hostAddress) ?: continue
                     val peerKey = "$senderIp:${dgram.port}"
                     val senderSockAddr = InetSocketAddress(dgram.address, dgram.port)
 
-                    when (pkt.type) {
-                        WirePacket.TYPE_AUTH_HELLO -> {
-                            if (pairingAuth.isLockedOutForPeer(peerKey)) {
-                                val remSec = ((pairingAuth.remainingLockoutMsForPeer(peerKey) + 999L) / 1000L)
-                                    .coerceAtLeast(1L)
-                                sendAuthLockedReply(sock, senderSockAddr, pkt.seqNum, remSec)
-                                postLockoutUiThrottled(remSec)
-                                continue
-                            }
-                            val challenge = pairingAuth.handleAuthHello(peerKey, pkt.payload, tvCodecCaps) ?: continue
-                            val reply = WirePacket(
-                                WirePacket.TYPE_AUTH_CHALLENGE,
-                                0, 0, pkt.seqNum, 0L, 0, 1, 0L, 0, challenge
-                            ).encode()
-                            sock.send(DatagramPacket(reply, reply.size, senderSockAddr))
+                    val won = processPairingPacket(
+                        pkt = pkt,
+                        peerKey = peerKey,
+                        mediaPeerEndpoint = peerKey,
+                        surface = surface,
+                        handoffClaimed = handoffClaimed,
+                        sendBytes = { replyBytes ->
+                            sock.send(DatagramPacket(replyBytes, replyBytes.size, senderSockAddr))
                         }
-
-                        WirePacket.TYPE_AUTH_OK -> {
-                            if ((pkt.flags and PairingAuth.AUTH_ROLE_CLIENT_PROOF) == 0) continue
-                            val result = pairingAuth.handleClientAuthProof(peerKey, pkt.payload)
-                            if (result == null) {
-                                val locked = pairingAuth.isLockedOutForPeer(peerKey)
-                                if (locked) {
-                                    val remSec = ((pairingAuth.remainingLockoutMsForPeer(peerKey) + 999L) / 1000L)
-                                        .coerceAtLeast(1L)
-                                    sendAuthLockedReply(sock, senderSockAddr, pkt.seqNum, remSec)
-                                    postLockoutUiThrottled(remSec)
-                                } else {
-                                    mainHandler.post {
-                                        tvStatusTitle.text = "PIN verification failed"
-                                    }
-                                }
-                                continue
-                            }
-
-                            val serverOk = WirePacket(
-                                WirePacket.TYPE_AUTH_OK,
-                                PairingAuth.AUTH_ROLE_SERVER_OK,
-                                0, pkt.seqNum, 0L, 0, 1, 0L, 0, result.serverOkPayload
-                            ).encode()
-                            sock.send(DatagramPacket(serverOk, serverOk.size, senderSockAddr))
-                            pairingRunning.set(false)
-                            sock.close()
-                            pairingSocket = null
-
-                            startAuthenticatedMediaPipeline(
-                                surface,
-                                result.keys,
-                                peerKey,
-                                result.negotiatedCodec == PairingAuth.CODEC_CAP_HEVC
-                            )
-                            return@Thread
-                        }
-                    }
+                    )
+                    if (won) return@Thread
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 if (pairingRunning.get()) {
                     mainHandler.post {
-                        tvStatusTitle.text = "Pairing socket error: ${e.message ?: "bind failed"}"
+                        tvStatusTitle.text = "UDP pairing error: ${t.javaClass.simpleName}: ${t.message ?: "bind failed"}"
                     }
                 }
             } finally {
                 try {
                     sock?.close()
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
                 if (pairingSocket === sock) {
                     pairingSocket = null
                 }
             }
-        }, "sm-tv-pair").apply { start() }
+        }, "sm-tv-pair-udp").apply { start() }
+
+        pairingTcpThread = Thread({
+            var srvSock: ServerSocket? = null
+            try {
+                srvSock = ServerSocket().apply {
+                    reuseAddress = true
+                    soTimeout = 250
+                    bind(InetSocketAddress(DiscoveryManager.DEFAULT_PORT))
+                }
+                pairingTcpSocket = srvSock
+
+                while (pairingRunning.get()) {
+                    val client = try {
+                        srvSock.accept()
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    if (!tcpSemaphore.tryAcquire()) {
+                        closeQuietly(client)
+                        continue
+                    }
+                    try {
+                        Thread({
+                            try {
+                                handleTcpPairingClient(client, surface, handoffClaimed)
+                            } finally {
+                                tcpSemaphore.release()
+                            }
+                        }, "sm-tv-pair-tcp-client").start()
+                    } catch (_: Throwable) {
+                        tcpSemaphore.release()
+                        closeQuietly(client)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (pairingRunning.get()) {
+                    mainHandler.post {
+                        tvStatusTitle.text = "TCP pairing error: ${t.javaClass.simpleName}: ${t.message ?: "bind failed"}"
+                    }
+                }
+            } finally {
+                try {
+                    srvSock?.close()
+                } catch (_: Throwable) {
+                }
+                if (pairingTcpSocket === srvSock) {
+                    pairingTcpSocket = null
+                }
+            }
+        }, "sm-tv-pair-tcp").apply { start() }
+    }
+
+    private fun handleTcpPairingClient(
+        client: Socket,
+        surface: Surface,
+        handoffClaimed: AtomicBoolean
+    ) {
+        try {
+            client.tcpNoDelay = true
+            val deadlineNs = System.nanoTime() + TCP_PAIR_MAX_WALL_MS * 1_000_000L
+            val senderIp = DiscoveryManager.normalizeLanIpv4(client.inetAddress?.hostAddress) ?: return
+            val peerKey = "$senderIp:${client.port}"
+            val mediaPeerEndpoint = "$senderIp:0"
+            val dis = DataInputStream(BufferedInputStream(client.getInputStream(), 2048))
+            val dos = DataOutputStream(client.getOutputStream())
+
+            var framesRead = 0
+            while (pairingRunning.get() && !handoffClaimed.get() && framesRead < MAX_FRAMES_PER_TCP_CONN) {
+                val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) break
+                client.soTimeout = remainingMs
+                    .coerceAtMost(TCP_PAIR_SO_TIMEOUT_MS.toLong())
+                    .toInt()
+                    .coerceAtLeast(1)
+                val frameLen = dis.readUnsignedShort()
+                if (frameLen !in 1..TCP_PAIR_MAX_FRAME_BYTES) break
+                val raw = ByteArray(frameLen)
+                dis.readFully(raw)
+                framesRead++
+                val pkt = try {
+                    WirePacket.decode(raw, 0, raw.size)
+                } catch (_: Throwable) {
+                    break
+                }
+                val won = processPairingPacket(
+                    pkt = pkt,
+                    peerKey = peerKey,
+                    mediaPeerEndpoint = mediaPeerEndpoint,
+                    surface = surface,
+                    handoffClaimed = handoffClaimed,
+                    sendBytes = { replyBytes ->
+                        if (replyBytes.size <= TCP_PAIR_MAX_FRAME_BYTES) {
+                            dos.writeShort(replyBytes.size)
+                            dos.write(replyBytes)
+                            dos.flush()
+                        }
+                    }
+                )
+                if (won) return
+            }
+        } catch (_: Throwable) {
+        } finally {
+            closeQuietly(client)
+        }
+    }
+
+    private fun closeQuietly(socket: Socket?) {
+        try {
+            socket?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Processes one decoded pairing packet from either UDP or TCP transport.
+     * Returns {@code true} if this call claimed the single-winner session handoff.
+     */
+    private fun processPairingPacket(
+        pkt: WirePacket,
+        peerKey: String,
+        mediaPeerEndpoint: String,
+        surface: Surface,
+        handoffClaimed: AtomicBoolean,
+        sendBytes: (ByteArray) -> Unit
+    ): Boolean {
+        if (!pairingRunning.get() || handoffClaimed.get()) return false
+        when (pkt.type) {
+            WirePacket.TYPE_AUTH_HELLO -> {
+                mainHandler.post {
+                    if (pairingRunning.get()) {
+                        tvStatusTitle.text = "Pairing: HELLO received..."
+                    }
+                }
+                if (pairingAuth.isLockedOutForPeer(peerKey)) {
+                    val remSec = ((pairingAuth.remainingLockoutMsForPeer(peerKey) + 999L) / 1000L)
+                        .coerceAtLeast(1L)
+                    sendAuthLockedReply(pkt.seqNum, remSec, sendBytes)
+                    postLockoutUiThrottled(remSec)
+                    return false
+                }
+                val challenge = pairingAuth.handleAuthHello(peerKey, pkt.payload, tvCodecCaps) ?: return false
+                val reply = WirePacket(
+                    WirePacket.TYPE_AUTH_CHALLENGE,
+                    0, 0, pkt.seqNum, 0L, 0, 1, 0L, 0, challenge
+                ).encode()
+                sendBytes(reply)
+            }
+
+            WirePacket.TYPE_AUTH_OK -> {
+                if ((pkt.flags and PairingAuth.AUTH_ROLE_CLIENT_PROOF) == 0) return false
+                val result = pairingAuth.handleClientAuthProof(peerKey, pkt.payload)
+                if (result == null) {
+                    val locked = pairingAuth.isLockedOutForPeer(peerKey)
+                    if (locked) {
+                        val remSec = ((pairingAuth.remainingLockoutMsForPeer(peerKey) + 999L) / 1000L)
+                            .coerceAtLeast(1L)
+                        sendAuthLockedReply(pkt.seqNum, remSec, sendBytes)
+                        postLockoutUiThrottled(remSec)
+                    } else {
+                        mainHandler.post {
+                            tvStatusTitle.text = "PIN verification failed"
+                        }
+                    }
+                    return false
+                }
+
+                if (!handoffClaimed.compareAndSet(false, true)) {
+                    result.keys.zeroizeAll()
+                    return false
+                }
+
+                val serverOk = WirePacket(
+                    WirePacket.TYPE_AUTH_OK,
+                    PairingAuth.AUTH_ROLE_SERVER_OK,
+                    0, pkt.seqNum, 0L, 0, 1, 0L, 0, result.serverOkPayload
+                ).encode()
+                try {
+                    sendBytes(serverOk)
+                } catch (_: Throwable) {
+                }
+                pairingRunning.set(false)
+                closePairingSockets()
+
+                val pipelineStarted = startAuthenticatedMediaPipeline(
+                    surface,
+                    result.keys,
+                    mediaPeerEndpoint,
+                    result.negotiatedCodec == PairingAuth.CODEC_CAP_HEVC
+                )
+                if (!pipelineStarted) {
+                    mainHandler.post {
+                        if (activityActive.get() && surface.isValid && engine == null) {
+                            startPairingServer(surface)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        return false
     }
 
     private fun sendAuthLockedReply(
-        sock: DatagramSocket,
-        target: InetSocketAddress,
         seqNum: Long,
-        remainingSeconds: Long
+        remainingSeconds: Long,
+        sendBytes: (ByteArray) -> Unit
     ) {
         try {
             val lockedPkt = WirePacket(
@@ -456,8 +640,8 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
                 0, 0, seqNum, 0L, 0, 1, 0L, 0,
                 WirePacket.encodeAuthLockedPayload(remainingSeconds)
             ).encode()
-            sock.send(DatagramPacket(lockedPkt, lockedPkt.size, target))
-        } catch (_: Exception) {
+            sendBytes(lockedPkt)
+        } catch (_: Throwable) {
         }
     }
 
@@ -507,19 +691,38 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun stopPairingServer() {
-        pairingRunning.set(false)
+    private fun closePairingSockets() {
         try {
             pairingSocket?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         pairingSocket = null
-        val thread = pairingThread
+        try {
+            pairingTcpSocket?.close()
+        } catch (_: Throwable) {
+        }
+        pairingTcpSocket = null
+    }
+
+    private fun stopPairingServer() {
+        pairingRunning.set(false)
+        closePairingSockets()
+        val udpT = pairingThread
         pairingThread = null
-        thread?.interrupt()
-        if (thread != null && thread !== Thread.currentThread()) {
+        val tcpT = pairingTcpThread
+        pairingTcpThread = null
+        udpT?.interrupt()
+        tcpT?.interrupt()
+        if (udpT != null && udpT !== Thread.currentThread()) {
             try {
-                thread.join(300L)
+                udpT.join(300L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        if (tcpT != null && tcpT !== Thread.currentThread()) {
+            try {
+                tcpT.join(300L)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -570,10 +773,10 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         keys: PairingAuth.DirectionalKeys,
         peerEndpoint: String,
         useHevc: Boolean
-    ) {
+    ): Boolean {
         try {
             synchronized(pipelineLock) {
-                if (!activityActive.get() || !surface.isValid) return
+                if (!activityActive.get() || !surface.isValid) return false
                 val dec = LowLatencyDecoder(surface, 1920, 1080, initialUseHevc = useHevc)
                 val aud = AudioReceiver()
                 dec.onVideoSizeChanged = { w, h ->
@@ -591,7 +794,7 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
                     mainHandler.post {
                         tvStatusTitle.text = "Decoder init error: ${e.message ?: "failed"}"
                     }
-                    return
+                    return false
                 }
                 val eng = NativeEngine(keys.txKey, keys.rxKey, keys.txPrefix, keys.rxPrefix)
                 if (!eng.isReady()) {
@@ -602,7 +805,7 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
                     mainHandler.post {
                         tvStatusTitle.text = errMsg
                     }
-                    return
+                    return false
                 }
 
                 verifiedPeerEndpoint = peerEndpoint
@@ -666,12 +869,15 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
                     mainHandler.post {
                         tvStatusTitle.text = "Failed to start encrypted receiver"
                     }
-                    return
+                    return false
                 }
 
                 decoder = dec
                 audioReceiver = aud
                 engine = eng
+                // Punch open stateful TV/hotspot UDP firewall immediately toward verified peer
+                eng.sendAckNack(0, 0)
+                return true
             }
         } finally {
             keys.zeroizeAll()
@@ -732,5 +938,10 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         private const val STREAM_WARN_MS = 2_500L
         private const val STREAM_RESET_MS = 30_000L
         private const val LOCKOUT_UI_THROTTLE_MS = 1_000L
+        private const val MAX_TCP_PAIR_HANDLERS = 4
+        private const val MAX_FRAMES_PER_TCP_CONN = 4
+        private const val TCP_PAIR_SO_TIMEOUT_MS = 4_000
+        private const val TCP_PAIR_MAX_WALL_MS = 8_000L
+        private const val TCP_PAIR_MAX_FRAME_BYTES = 1280
     }
 }

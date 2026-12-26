@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -22,15 +23,20 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.view.Surface
 import android.view.WindowManager
 import com.screenmirror.R
@@ -40,8 +46,12 @@ import com.screenmirror.protocol.AdaptiveController
 import com.screenmirror.protocol.PairingAuth
 import com.screenmirror.protocol.WirePacket
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
 import java.util.Arrays
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -86,7 +96,27 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var browserBoundPort: Int = 0
     private var lastBrowserFrameNs: Long = 0L
+    private var lastBrowserAdaptNs: Long = 0L
+    private var browserCleanTicks: Int = 0
+    @Volatile
+    private var browserFrameIntervalNs: Long = BROWSER_DEFAULT_INTERVAL_NS
+    @Volatile
+    private var browserJpegQuality: Int = BROWSER_DEFAULT_JPEG_QUALITY
     private val browserJpegOut = ByteArrayOutputStream(64 * 1024)
+
+    private val recordingLock = Any()
+    @Volatile
+    private var recordingRequested: Boolean = false
+    private var mediaMuxer: MediaMuxer? = null
+    private var muxerVideoTrack: Int = -1
+    private var muxerStarted: Boolean = false
+    private var muxerWaitingKeyframe: Boolean = true
+    private var muxerBasePtsUs: Long = -1L
+    private var recordingVideoFormat: MediaFormat? = null
+    private var recordingPfd: ParcelFileDescriptor? = null
+    private var recordingMediaUri: Uri? = null
+    private var recordingFilePath: String? = null
+    private val muxerBufferInfo = MediaCodec.BufferInfo()
 
     private var engine: NativeEngine? = null
     private var discovery: DiscoveryManager? = null
@@ -242,6 +272,15 @@ class ScreenCaptureService : Service() {
             applyQualityPreset(preset)
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_SET_RECORDING) {
+            if (!running.get()) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            val enableRec = intent.getBooleanExtra(EXTRA_RECORDING, false)
+            setRecordingEnabled(enableRec)
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_INPUT_EVENT) {
             if (!running.get()) {
                 stopSelf()
@@ -311,6 +350,9 @@ class ScreenCaptureService : Service() {
             currentMuted = audioMuted
             currentPreset = preset
             useHevc = requestedHevc && preset != PRESET_CHEAP_TV_540P
+            val startRec = intent.getBooleanExtra(EXTRA_RECORDING, false)
+            recordingRequested = startRec
+            currentRecording = startRec
 
             adaptive = AdaptiveController()
             val (dispW, dispH) = detectSourceDisplayDimensions()
@@ -401,6 +443,8 @@ class ScreenCaptureService : Service() {
                 startVideoEncoderAndVirtualDisplay(
                     projection, handler, profile.width, profile.height, profile.bitrateBps, profile.targetFps
                 )
+            }
+            if (validNativeTarget || browserMode) {
                 startInternalAudioCapture(projection)
             }
 
@@ -604,6 +648,9 @@ class ScreenCaptureService : Service() {
                             ) {
                                 txFramesCount.incrementAndGet()
                             }
+                            if (recordingRequested && !isConfig) {
+                                writeVideoSampleToMuxer(bytes, info.flags, alignedPtsUs)
+                            }
                         }
                         mc.releaseOutputBuffer(index, false)
                     } catch (_: IllegalStateException) {
@@ -611,7 +658,15 @@ class ScreenCaptureService : Service() {
                 }
 
                 override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {}
-                override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {}
+                override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                    if (mc !== videoEncoder) return
+                    synchronized(recordingLock) {
+                        recordingVideoFormat = format
+                        if (recordingRequested && mediaMuxer == null) {
+                            startMediaMuxerLocked(format)
+                        }
+                    }
+                }
             }, handler)
 
             encoder.start()
@@ -804,6 +859,15 @@ class ScreenCaptureService : Service() {
                         val read = record.read(pcmBatch, 0, pcmBatch.size)
                         if (read <= 0 || audioMuted) continue
                         val ptsUs = streamPtsUs()
+
+                        if (browserModeActive) {
+                            val bSrv = browserServer
+                            if (bSrv != null && bSrv.activeAuthenticatedViewerCount() > 0) {
+                                bSrv.broadcastAudioPcm(pcmBatch, read)
+                            }
+                        }
+
+                        if (engine == null) continue
 
                         if (opusMc != null) {
                             val ok = encodeAndSendOpus(opusMc, pcmBatch, read, ptsUs, outInfo)
@@ -1153,7 +1217,8 @@ class ScreenCaptureService : Service() {
                         return@setOnImageAvailableListener
                     }
                     val nowNs = System.nanoTime()
-                    if (nowNs - lastBrowserFrameNs < BROWSER_FRAME_INTERVAL_NS) {
+                    adaptBrowserQuality(srv, nowNs)
+                    if (nowNs - lastBrowserFrameNs < browserFrameIntervalNs) {
                         return@setOnImageAvailableListener
                     }
                     lastBrowserFrameNs = nowNs
@@ -1257,8 +1322,197 @@ class ScreenCaptureService : Service() {
 
         if (browserStopping || !running.get()) return
         browserJpegOut.reset()
-        if (bmp.compress(Bitmap.CompressFormat.JPEG, BROWSER_JPEG_QUALITY, browserJpegOut)) {
+        if (bmp.compress(Bitmap.CompressFormat.JPEG, browserJpegQuality, browserJpegOut)) {
             server.broadcastJpegFrame(browserJpegOut.toByteArray())
+        }
+    }
+
+    private fun adaptBrowserQuality(server: BrowserMirrorServer, nowNs: Long) {
+        if (nowNs - lastBrowserAdaptNs < 1_000_000_000L) return
+        lastBrowserAdaptNs = nowNs
+        val drops = server.consumeDroppedVideoFrames()
+        if (drops > 0L) {
+            browserCleanTicks = 0
+            browserFrameIntervalNs = (browserFrameIntervalNs + 10_000_000L)
+                .coerceAtMost(BROWSER_MAX_INTERVAL_NS)
+            browserJpegQuality = (browserJpegQuality - 5)
+                .coerceAtLeast(BROWSER_MIN_JPEG_QUALITY)
+        } else {
+            browserCleanTicks++
+            if (browserCleanTicks >= 3) {
+                browserCleanTicks = 0
+                browserFrameIntervalNs = (browserFrameIntervalNs - 5_000_000L)
+                    .coerceAtLeast(BROWSER_MIN_INTERVAL_NS)
+                browserJpegQuality = (browserJpegQuality + 5)
+                    .coerceAtMost(BROWSER_MAX_JPEG_QUALITY)
+            }
+        }
+    }
+
+    private fun setRecordingEnabled(enable: Boolean) {
+        if (enable) {
+            if (videoEncoder == null) {
+                currentRecording = false
+                recordingRequested = false
+                return
+            }
+            synchronized(recordingLock) {
+                recordingRequested = true
+                currentRecording = true
+                val fmt = recordingVideoFormat ?: try {
+                    videoEncoder?.outputFormat
+                } catch (_: IllegalStateException) {
+                    null
+                }
+                if (fmt != null && mediaMuxer == null) {
+                    startMediaMuxerLocked(fmt)
+                }
+            }
+            requestSyncFrame()
+        } else {
+            stopMediaMuxer()
+        }
+        notifyStateChanged(running.get())
+    }
+
+    private fun startMediaMuxerLocked(format: MediaFormat) {
+        if (mediaMuxer != null) return
+        val fileName = "VeloCast_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4"
+        try {
+            val muxer: MediaMuxer
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/VeloCast")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("MediaStore insert failed")
+                val pfd = contentResolver.openFileDescriptor(uri, "w")
+                    ?: run {
+                        contentResolver.delete(uri, null, null)
+                        throw IllegalStateException("ParcelFileDescriptor open failed")
+                    }
+                recordingMediaUri = uri
+                recordingPfd = pfd
+                muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            } else {
+                val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, fileName)
+                recordingFilePath = outFile.absolutePath
+                muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            }
+            mediaMuxer = muxer
+            muxerVideoTrack = muxer.addTrack(format)
+            muxer.start()
+            muxerStarted = true
+            muxerWaitingKeyframe = true
+            muxerBasePtsUs = -1L
+        } catch (_: Throwable) {
+            cleanupFailedMuxerLocked()
+        }
+    }
+
+    private fun writeVideoSampleToMuxer(bytes: ByteArray, codecFlags: Int, ptsUs: Long) {
+        val isKeyframe = (codecFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+        synchronized(recordingLock) {
+            val muxer = mediaMuxer ?: return
+            if (!muxerStarted || muxerVideoTrack < 0) return
+            if (muxerWaitingKeyframe) {
+                if (!isKeyframe) return
+                muxerWaitingKeyframe = false
+                muxerBasePtsUs = ptsUs
+            }
+            val relPtsUs = (ptsUs - muxerBasePtsUs).coerceAtLeast(0L)
+            muxerBufferInfo.set(0, bytes.size, relPtsUs, if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+            try {
+                muxer.writeSampleData(muxerVideoTrack, ByteBuffer.wrap(bytes), muxerBufferInfo)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun cleanupFailedMuxerLocked() {
+        try {
+            mediaMuxer?.release()
+        } catch (_: Throwable) {
+        }
+        mediaMuxer = null
+        muxerVideoTrack = -1
+        muxerStarted = false
+        muxerWaitingKeyframe = true
+        muxerBasePtsUs = -1L
+        try {
+            recordingPfd?.close()
+        } catch (_: Throwable) {
+        }
+        recordingPfd = null
+        val uri = recordingMediaUri
+        recordingMediaUri = null
+        if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                contentResolver.delete(uri, null, null)
+            } catch (_: Throwable) {
+            }
+        }
+        recordingFilePath = null
+        recordingRequested = false
+        currentRecording = false
+    }
+
+    private fun stopMediaMuxer() {
+        synchronized(recordingLock) {
+            recordingRequested = false
+            currentRecording = false
+            val muxer = mediaMuxer
+            val wroteFrames = muxerStarted && !muxerWaitingKeyframe
+            mediaMuxer = null
+            muxerVideoTrack = -1
+            muxerStarted = false
+            muxerWaitingKeyframe = true
+            muxerBasePtsUs = -1L
+            if (muxer != null) {
+                try {
+                    if (wroteFrames) {
+                        muxer.stop()
+                    }
+                } catch (_: Throwable) {
+                }
+                try {
+                    muxer.release()
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                recordingPfd?.close()
+            } catch (_: Throwable) {
+            }
+            recordingPfd = null
+            val uri = recordingMediaUri
+            recordingMediaUri = null
+            if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    if (wroteFrames) {
+                        val done = ContentValues().apply {
+                            put(MediaStore.Video.Media.IS_PENDING, 0)
+                        }
+                        contentResolver.update(uri, done, null, null)
+                    } else {
+                        contentResolver.delete(uri, null, null)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            val path = recordingFilePath
+            recordingFilePath = null
+            if (!wroteFrames && path != null) {
+                try {
+                    File(path).delete()
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -1275,6 +1529,10 @@ class ScreenCaptureService : Service() {
     }
 
     private fun cleanupSessionResources() {
+        stopMediaMuxer()
+        synchronized(recordingLock) {
+            recordingVideoFormat = null
+        }
         val wasRunning = running.getAndSet(false) || isRunning
         if (activeInstance === this) {
             activeInstance = null
@@ -1315,6 +1573,10 @@ class ScreenCaptureService : Service() {
         browserPackBuffer = null
         browserRowScratch = null
         lastBrowserFrameNs = 0L
+        lastBrowserAdaptNs = 0L
+        browserCleanTicks = 0
+        browserFrameIntervalNs = BROWSER_DEFAULT_INTERVAL_NS
+        browserJpegQuality = BROWSER_DEFAULT_JPEG_QUALITY
         currentBrowserUrl = null
         currentBrowserPin = null
         currentBrowserError = null
@@ -1417,6 +1679,7 @@ class ScreenCaptureService : Service() {
         const val ACTION_STOP = "com.screenmirror.action.STOP_CAPTURE"
         const val ACTION_SET_MUTED = "com.screenmirror.action.SET_MUTED"
         const val ACTION_SET_PRESET = "com.screenmirror.action.SET_PRESET"
+        const val ACTION_SET_RECORDING = "com.screenmirror.action.SET_RECORDING"
         const val ACTION_INPUT_EVENT = "com.screenmirror.action.INPUT_EVENT"
         const val ACTION_STATE_CHANGED = "com.screenmirror.action.CAPTURE_STATE_CHANGED"
         const val ACTION_TELEMETRY = "com.screenmirror.action.CAPTURE_TELEMETRY"
@@ -1440,6 +1703,7 @@ class ScreenCaptureService : Service() {
         const val EXTRA_MUTED = "extra_muted"
         const val EXTRA_USE_HEVC = "extra_use_hevc"
         const val EXTRA_PRESET = "extra_preset"
+        const val EXTRA_RECORDING = "extra_recording"
         const val PRESET_AUTO_1080P = "AUTO_1080P"
         const val PRESET_BALANCED_720P = "BALANCED_720P"
         const val PRESET_CHEAP_TV_540P = "CHEAP_TV_540P"
@@ -1451,6 +1715,9 @@ class ScreenCaptureService : Service() {
             private set
         @Volatile
         var currentPreset: String = PRESET_AUTO_1080P
+            private set
+        @Volatile
+        var currentRecording: Boolean = false
             private set
         @Volatile
         var currentBrowserUrl: String? = null
@@ -1472,8 +1739,12 @@ class ScreenCaptureService : Service() {
                 svc.engine?.sendInputEvent(action, normX, normY)
             }
         }
-        private const val BROWSER_FRAME_INTERVAL_NS = 55_000_000L // ~18 fps cap
-        private const val BROWSER_JPEG_QUALITY = 70
+        private const val BROWSER_MIN_INTERVAL_NS = 50_000_000L // 20 fps max
+        private const val BROWSER_DEFAULT_INTERVAL_NS = 55_000_000L // ~18 fps
+        private const val BROWSER_MAX_INTERVAL_NS = 100_000_000L // 10 fps min
+        private const val BROWSER_MIN_JPEG_QUALITY = 55
+        private const val BROWSER_DEFAULT_JPEG_QUALITY = 70
+        private const val BROWSER_MAX_JPEG_QUALITY = 80
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_DATA_INTENT = "extra_data_intent"
         const val EXTRA_ENDPOINT = "extra_endpoint"

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,6 +35,7 @@ pub struct NativeTransport {
     socket: Arc<Mutex<Option<Arc<UdpSocket>>>>,
     socket_gen: Arc<AtomicU64>,
     peer_addr: Arc<Mutex<Option<SocketAddr>>>,
+    expected_peer_ip: Arc<Mutex<Option<IpAddr>>>,
     session: Arc<Mutex<AeadSession>>,
     counters: Arc<TelemetryCounters>,
     seq_counter: Arc<AtomicU64>,
@@ -188,6 +189,7 @@ impl NativeTransport {
             socket: Arc::new(Mutex::new(None)),
             socket_gen: Arc::new(AtomicU64::new(0)),
             peer_addr: Arc::new(Mutex::new(None)),
+            expected_peer_ip: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new(AeadSession::new(
                 &tx_key, &rx_key, tx_prefix, rx_prefix,
             ))),
@@ -220,13 +222,14 @@ impl NativeTransport {
         let sock = Arc::new(bind_udp_with_reuseaddr(local_bind)?);
         *lock_or_recover(&self.socket) = Some(sock);
         self.socket_gen.fetch_add(1, Ordering::Release);
-        *lock_or_recover(&self.peer_addr) = remote_peer;
+        self.set_remote_peer(remote_peer);
         self.running.store(true, Ordering::SeqCst);
 
         let running = Arc::clone(&self.running);
         let socket_ref = Arc::clone(&self.socket);
         let socket_gen_ref = Arc::clone(&self.socket_gen);
         let peer_ref = Arc::clone(&self.peer_addr);
+        let expected_ip_ref = Arc::clone(&self.expected_peer_ip);
         let session_ref = Arc::clone(&self.session);
         let counters = Arc::clone(&self.counters);
         let seq_counter = Arc::clone(&self.seq_counter);
@@ -262,6 +265,11 @@ impl NativeTransport {
                             || src.ip().is_multicast()
                         {
                             continue;
+                        }
+                        if let Some(expected_ip) = *lock_or_recover(&expected_ip_ref) {
+                            if src.ip() != expected_ip {
+                                continue;
+                            }
                         }
 
                         // Authenticate & decrypt FIRST (ChaCha20-Poly1305 + ReplayWindow)
@@ -385,6 +393,7 @@ impl NativeTransport {
                 if last_ping.elapsed() >= Duration::from_millis(500) {
                     last_ping = Instant::now();
                     if let Some(peer) = *lock_or_recover(&peer_ref) {
+                        if peer.port() != 0 {
                         let ping_seq = seq_counter.fetch_add(1, Ordering::Relaxed) as u32;
                         let ping_hdr = WireHeader {
                             version: PROTOCOL_VERSION,
@@ -408,6 +417,7 @@ impl NativeTransport {
                                 }
                                 pending_pings.push_back((ping_seq, Instant::now()));
                             }
+                        }
                         }
                     }
                 }
@@ -455,10 +465,27 @@ impl NativeTransport {
         };
         *lock_or_recover(&self.socket) = Some(Arc::new(sock));
         self.socket_gen.fetch_add(1, Ordering::Release);
-        if let Some(peer) = remote_peer {
-            *lock_or_recover(&self.peer_addr) = Some(peer);
+        if remote_peer.is_some() {
+            self.set_remote_peer(remote_peer);
         }
         Ok(())
+    }
+
+    fn set_remote_peer(&self, remote_peer: Option<SocketAddr>) {
+        match remote_peer {
+            Some(addr) if addr.port() == 0 => {
+                *lock_or_recover(&self.expected_peer_ip) = Some(addr.ip());
+                *lock_or_recover(&self.peer_addr) = None;
+            }
+            Some(addr) => {
+                *lock_or_recover(&self.expected_peer_ip) = Some(addr.ip());
+                *lock_or_recover(&self.peer_addr) = Some(addr);
+            }
+            None => {
+                *lock_or_recover(&self.expected_peer_ip) = None;
+                *lock_or_recover(&self.peer_addr) = None;
+            }
+        }
     }
 
     /// Sends periodic receiver telemetry (`fec_repairs`, `dropped_frames`) over `TYPE_ACK_NACK`.
@@ -690,5 +717,6 @@ impl NativeTransport {
         *lock_or_recover(&self.socket) = None;
         self.socket_gen.fetch_add(1, Ordering::Release);
         *lock_or_recover(&self.peer_addr) = None;
+        *lock_or_recover(&self.expected_peer_ip) = None;
     }
 }

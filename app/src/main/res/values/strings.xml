@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ScreenMirror</string>
+    <string name="app_name">VeloCast</string>
     <string name="mode_sender">Cast This Screen (Sender)</string>
     <string name="mode_receiver">TV Receiver Mode</string>
-    <string name="subtitle_lean">Zero-bloat low-latency LAN mirroring</string>
+    <string name="subtitle_lean">Ultra-low-latency LAN &amp; TV mirroring</string>
+    <string name="footer_capabilities">LAN · Wi-Fi Direct · Browser TV</string>
     <string name="tv_waiting">Ready to Pair</string>
     <string name="tv_rotate_pin">New PIN</string>
     <string name="tv_qr_ip_only">QR: IP Only</string>
@@ -24,11 +25,13 @@
     <string name="sender_preset_cheap_tv">Preset: Cheap-TV H.264 540p</string>
     <string name="sender_start_cast">Start Mirroring</string>
     <string name="sender_stop_cast">Stop Mirroring</string>
+    <string name="sender_record_mp4">Record MP4</string>
+    <string name="sender_stop_record">Stop Rec</string>
     <string name="sender_audio_denied_warning">Audio permission denied — video-only casting will run</string>
     <string name="qr_scanner_prompt">Point camera at TV QR code</string>
-    <string name="qr_scanner_invalid">Ignored non-ScreenMirror QR code</string>
+    <string name="qr_scanner_invalid">Ignored non-VeloCast QR code</string>
     <string name="qr_scanner_cancel">Cancel</string>
-    <string name="notif_channel_name">Screen Mirroring</string>
-    <string name="notif_title">Mirroring Screen</string>
+    <string name="notif_channel_name">VeloCast Mirroring</string>
+    <string name="notif_title">VeloCast Active</string>
     <string name="notif_text">Low-latency stream active</string>
 </resources>

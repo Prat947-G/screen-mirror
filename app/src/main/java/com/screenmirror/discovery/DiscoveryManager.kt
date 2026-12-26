@@ -378,26 +378,49 @@ class DiscoveryManager(private val context: Context) {
         fun isValidPort(port: Int): Boolean = port in MIN_UNPRIVILEGED_PORT..MAX_PORT
 
         /**
+         * Strips optional brackets, optional {@code %zoneId}, and optional {@code ::ffff:}
+         * IPv4-mapped IPv6 prefix, and returns a canonicalized literal LAN IPv4 address
+         * ({@code "$o0.$o1.$o2.$o3"}), or {@code null} if invalid.
+         */
+        fun normalizeLanIpv4(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            var candidate = raw.trim()
+            if (candidate.startsWith("[") && candidate.endsWith("]") && candidate.length > 2) {
+                candidate = candidate.substring(1, candidate.length - 1).trim()
+            }
+            val zoneIdx = candidate.indexOf('%')
+            if (zoneIdx >= 0) {
+                candidate = candidate.substring(0, zoneIdx).trim()
+            }
+            if (candidate.startsWith("::ffff:", ignoreCase = true)) {
+                candidate = candidate.substring(7).trim()
+            }
+            return parseCanonicalLanIpv4(candidate)
+        }
+
+        /**
          * Validates that {@code host} is a literal RFC 1918 private or link-local IPv4 address
          * without performing DNS resolution.
          */
-        fun isValidLanIpv4(host: String?): Boolean {
-            if (host.isNullOrBlank()) return false
-            val match = IPV4_LITERAL_REGEX.matchEntire(host.trim()) ?: return false
-            val o0 = match.groupValues[1].toIntOrNull() ?: return false
-            val o1 = match.groupValues[2].toIntOrNull() ?: return false
-            val o2 = match.groupValues[3].toIntOrNull() ?: return false
-            val o3 = match.groupValues[4].toIntOrNull() ?: return false
+        fun isValidLanIpv4(host: String?): Boolean = parseCanonicalLanIpv4(host) != null
+
+        private fun parseCanonicalLanIpv4(host: String?): String? {
+            if (host.isNullOrBlank()) return null
+            val match = IPV4_LITERAL_REGEX.matchEntire(host.trim()) ?: return null
+            val o0 = match.groupValues[1].toIntOrNull() ?: return null
+            val o1 = match.groupValues[2].toIntOrNull() ?: return null
+            val o2 = match.groupValues[3].toIntOrNull() ?: return null
+            val o3 = match.groupValues[4].toIntOrNull() ?: return null
             if (o0 !in 0..255 || o1 !in 0..255 || o2 !in 0..255 || o3 !in 0..255) {
-                return false
+                return null
             }
             // RFC 1918 private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-            if (o0 == 10) return true
-            if (o0 == 172 && o1 in 16..31) return true
-            if (o0 == 192 && o1 == 168) return true
             // Link-local (Wi-Fi Direct / P2P): 169.254.0.0/16
-            if (o0 == 169 && o1 == 254) return true
-            return false
+            val isLan = (o0 == 10) ||
+                (o0 == 172 && o1 in 16..31) ||
+                (o0 == 192 && o1 == 168) ||
+                (o0 == 169 && o1 == 254)
+            return if (isLan) "$o0.$o1.$o2.$o3" else null
         }
 
         fun sanitizeServiceName(raw: String?): String {
