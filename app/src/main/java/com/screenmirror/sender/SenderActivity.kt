@@ -722,12 +722,6 @@ class SenderActivity : Activity() {
                 sock.send(DatagramPacket(helloRaw, helloRaw.size, targetSockAddr))
                 udpChallenge = receiveAuthPacket(sock, targetIp, parsed.port, WirePacket.TYPE_AUTH_CHALLENGE, UDP_HELLO_RETRY_MS.toLong())
 
-                if (udpChallenge == null) {
-                    // Retransmit HELLO once after 1.0s and wait another 1.0s before TCP fallback
-                    sock.send(DatagramPacket(helloRaw, helloRaw.size, targetSockAddr))
-                    udpChallenge = receiveAuthPacket(sock, targetIp, parsed.port, WirePacket.TYPE_AUTH_CHALLENGE, UDP_HELLO_RETRY_MS.toLong())
-                }
-
                 if (udpChallenge != null) {
                     sock.soTimeout = HANDSHAKE_TIMEOUT_MS.toInt()
                     val clientAuth = hs.processChallengeAndCreateAuth(pin, udpChallenge!!.payload)
@@ -986,7 +980,7 @@ class SenderActivity : Activity() {
         private const val REQ_QR_SCAN = 103
         private const val REQ_QR_SCAN_EXTERNAL = 104
         private const val HANDSHAKE_TIMEOUT_MS = 8000L
-        private const val UDP_HELLO_RETRY_MS = 1000
+        private const val UDP_HELLO_RETRY_MS = 2500
         private const val TCP_CONNECT_TIMEOUT_MS = 2000
         private const val TCP_PAIR_MAX_FRAME_BYTES = 1280
         private const val LASER_THROTTLE_MS = 16L
