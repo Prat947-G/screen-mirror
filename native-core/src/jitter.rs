@@ -257,8 +257,8 @@ impl FrameSlot {
             }
             if let Some((rel_idx, payload)) = fec::recover_single(&slots, parity) {
                 let target_idx = (start + rel_idx) as u16;
-                if !self.fragments.contains_key(&target_idx) {
-                    self.fragments.insert(target_idx, payload);
+                if let std::collections::btree_map::Entry::Vacant(e) = self.fragments.entry(target_idx) {
+                    e.insert(payload);
                     self.frag_group_ids.insert(target_idx, gid);
                     self.recovered_via_fec = true;
                     repairs += 1;
@@ -368,8 +368,8 @@ impl RingJitterBuffer {
             return (None, request_pli);
         }
         let idx = hdr.frag_index;
-        if !slot.fragments.contains_key(&idx) {
-            slot.fragments.insert(idx, payload.to_vec());
+        if let std::collections::btree_map::Entry::Vacant(e) = slot.fragments.entry(idx) {
+            e.insert(payload.to_vec());
             slot.frag_group_ids.insert(idx, hdr.fec_group_id);
             slot.flags |= hdr.flags;
         }

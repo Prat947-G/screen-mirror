@@ -278,6 +278,59 @@ class DiscoveryManager(private val context: Context) {
         }
     }
 
+    @Suppress("DEPRECATION")
+    fun findLanNetwork(): Network? {
+        val cm = connectivityManager ?: return null
+        return try {
+            cm.allNetworks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun bindSocketToLan(socket: java.net.DatagramSocket) {
+        val net = findLanNetwork() ?: return
+        try {
+            net.bindSocket(socket)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun bindSocketToLan(socket: java.net.Socket) {
+        val net = findLanNetwork() ?: return
+        try {
+            net.bindSocket(socket)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun getLocalLanIpv4(): String? {
+        val cm = connectivityManager
+        val net = findLanNetwork()
+        if (cm != null && net != null) {
+            val lp = cm.getLinkProperties(net)
+            val ip = lp?.linkAddresses
+                ?.mapNotNull { (it.address as? Inet4Address)?.hostAddress }
+                ?.firstOrNull { isValidLanIpv4(it) }
+            if (ip != null) return ip
+        }
+        return try {
+            Collections.list(NetworkInterface.getNetworkInterfaces())
+                .asSequence()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { Collections.list(it.inetAddresses).asSequence() }
+                .mapNotNull { (it as? Inet4Address)?.hostAddress }
+                .firstOrNull { isValidLanIpv4(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /**
      * Watches active Wi-Fi/LAN network transitions to trigger debounced UDP socket rebinds
      * only when the active interface or IPv4 address actually changes.

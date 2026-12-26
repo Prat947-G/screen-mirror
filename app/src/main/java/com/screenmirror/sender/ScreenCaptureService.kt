@@ -349,7 +349,9 @@ class ScreenCaptureService : Service() {
             audioMuted = intent.getBooleanExtra(EXTRA_MUTED, false)
             currentMuted = audioMuted
             currentPreset = preset
-            useHevc = requestedHevc && preset != PRESET_CHEAP_TV_540P
+            useHevc = (requestedHevc || preset == PRESET_HIGH_QUALITY)
+                && preset != PRESET_CHEAP_TV_540P
+                && supportsHardwareHevcEncoder()
             val startRec = intent.getBooleanExtra(EXTRA_RECORDING, false)
             recordingRequested = startRec
             currentRecording = startRec
@@ -357,7 +359,10 @@ class ScreenCaptureService : Service() {
             adaptive = AdaptiveController()
             val (dispW, dispH) = detectSourceDisplayDimensions()
             adaptive.setSourceDimensions(dispW, dispH)
-            adaptive.setMaxTierIndex(presetToMaxTier(preset))
+            adaptive.setQualityPreset(presetToQualityPreset(preset))
+            if (preset == PRESET_CHEAP_TV_540P || preset == PRESET_BALANCED_720P) {
+                adaptive.setMaxTierIndex(presetToMaxTier(preset))
+            }
             currentFecGroupSize = adaptive.currentProfile().fecGroupSize
             lastPliCount = 0L
             lastPacketsTx = 0L
@@ -392,9 +397,15 @@ class ScreenCaptureService : Service() {
             acquireLocksAndThermalListener()
 
             var localBindSpec: String? = null
-            if (validNativeTarget && keys != null) {
+            if (validNativeTarget) {
+                val activeKeys = checkNotNull(keys)
                 // STEP 4: Fail-closed encrypted UDP transport + NetworkCallback rebind
-                val eng = NativeEngine(keys.txKey, keys.rxKey, keys.txPrefix, keys.rxPrefix)
+                val eng = NativeEngine(
+                    activeKeys.txKey,
+                    activeKeys.rxKey,
+                    activeKeys.txPrefix,
+                    activeKeys.rxPrefix
+                )
                 if (!eng.isReady()) {
                     eng.stop()
                     stopCaptureAndSelf()
@@ -914,7 +925,7 @@ class ScreenCaptureService : Service() {
                 48_000,
                 2
             ).apply {
-                setInteger(MediaFormat.KEY_BIT_RATE, OPUS_BITRATE_BPS)
+                setInteger(MediaFormat.KEY_BIT_RATE, opusBitrateForPreset(currentPreset))
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, AUDIO_BATCH_BYTES)
             }
             mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
@@ -1004,6 +1015,23 @@ class ScreenCaptureService : Service() {
         return Pair(dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
     }
 
+    private fun presetToQualityPreset(preset: String): AdaptiveController.QualityPreset {
+        return when (preset) {
+            PRESET_HIGH_QUALITY, PRESET_AUTO_1080P -> AdaptiveController.QualityPreset.HIGH_QUALITY
+            PRESET_BALANCED, PRESET_BALANCED_720P -> AdaptiveController.QualityPreset.BALANCED
+            PRESET_LOW_LATENCY, PRESET_CHEAP_TV_540P -> AdaptiveController.QualityPreset.LOW_LATENCY
+            else -> AdaptiveController.QualityPreset.BALANCED
+        }
+    }
+
+    private fun opusBitrateForPreset(preset: String): Int {
+        return when (preset) {
+            PRESET_HIGH_QUALITY, PRESET_AUTO_1080P -> OPUS_BITRATE_HIGH_QUALITY_BPS
+            PRESET_LOW_LATENCY, PRESET_CHEAP_TV_540P -> OPUS_BITRATE_LOW_LATENCY_BPS
+            else -> OPUS_BITRATE_BALANCED_BPS
+        }
+    }
+
     private fun presetToMaxTier(preset: String): Int {
         return when (preset) {
             PRESET_CHEAP_TV_540P -> 0
@@ -1015,11 +1043,14 @@ class ScreenCaptureService : Service() {
     private fun applyQualityPreset(preset: String) {
         if (!running.get()) return
         currentPreset = preset
-        val maxTier = presetToMaxTier(preset)
-        adaptive.setMaxTierIndex(maxTier)
-        val switchFromHevc = (preset == PRESET_CHEAP_TV_540P && useHevc)
-        if (switchFromHevc) {
-            useHevc = false
+        adaptive.setQualityPreset(presetToQualityPreset(preset))
+        if (preset == PRESET_CHEAP_TV_540P || preset == PRESET_BALANCED_720P) {
+            adaptive.setMaxTierIndex(presetToMaxTier(preset))
+        }
+        useHevc = when (preset) {
+            PRESET_CHEAP_TV_540P -> false
+            PRESET_HIGH_QUALITY -> supportsHardwareHevcEncoder()
+            else -> useHevc
         }
         val profile = adaptive.currentProfile()
         encoderHandler?.post {
@@ -1159,7 +1190,7 @@ class ScreenCaptureService : Service() {
     ) {
         val maxEdge = when (currentPreset) {
             PRESET_CHEAP_TV_540P -> 960
-            PRESET_BALANCED_720P -> 1280
+            PRESET_BALANCED_720P, PRESET_BALANCED, PRESET_LOW_LATENCY -> 1280
             else -> 1440
         }
         val scaled = AdaptiveController.computeTargetDimensions(dispW, dispH, maxEdge)
@@ -1704,6 +1735,9 @@ class ScreenCaptureService : Service() {
         const val EXTRA_USE_HEVC = "extra_use_hevc"
         const val EXTRA_PRESET = "extra_preset"
         const val EXTRA_RECORDING = "extra_recording"
+        const val PRESET_HIGH_QUALITY = "HIGH_QUALITY"
+        const val PRESET_BALANCED = "BALANCED"
+        const val PRESET_LOW_LATENCY = "LOW_LATENCY"
         const val PRESET_AUTO_1080P = "AUTO_1080P"
         const val PRESET_BALANCED_720P = "BALANCED_720P"
         const val PRESET_CHEAP_TV_540P = "CHEAP_TV_540P"
@@ -1757,7 +1791,9 @@ class ScreenCaptureService : Service() {
         private const val AUDIO_BATCH_BYTES = 3840 // 20 ms @ 48 kHz stereo PCM16
         private const val PCM_MTU_CHUNK_BYTES = 960 // 5 ms @ 48 kHz stereo PCM16 (< 1226-byte MTU)
         private const val PCM_BYTES_PER_SEC = 48_000L * 2L * 2L
-        private const val OPUS_BITRATE_BPS = 96_000
+        private const val OPUS_BITRATE_LOW_LATENCY_BPS = 128_000
+        private const val OPUS_BITRATE_BALANCED_BPS = 160_000
+        private const val OPUS_BITRATE_HIGH_QUALITY_BPS = 192_000
 
         fun supportsHardwareHevcEncoder(): Boolean {
             return try {

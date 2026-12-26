@@ -61,6 +61,7 @@ class SenderActivity : Activity() {
     private lateinit var btnQualityPreset: Button
     private lateinit var btnStartCast: Button
     private lateinit var btnRecordCast: Button
+    private lateinit var btnTrustedReconnect: Button
     private lateinit var listAdapter: ArrayAdapter<String>
 
     private val discoveredReceivers = ArrayList<DiscoveryManager.DiscoveredReceiver>()
@@ -70,7 +71,8 @@ class SenderActivity : Activity() {
     private var isCasting = false
     private var isMuted = false
     private var isRecording = false
-    private var currentPreset = ScreenCaptureService.PRESET_AUTO_1080P
+    private var currentPreset = ScreenCaptureService.PRESET_HIGH_QUALITY
+    private var lastSelectedReceiverName: String? = null
     private var lastLaserMoveMs = 0L
     private var laserDownTimeMs = 0L
     private var laserDownX = 0f
@@ -141,11 +143,29 @@ class SenderActivity : Activity() {
         btnQualityPreset = findViewById(R.id.btnQualityPreset)
         btnStartCast = findViewById(R.id.btnStartCast)
         btnRecordCast = findViewById(R.id.btnRecordCast)
+        btnTrustedReconnect = findViewById(R.id.btnTrustedReconnect)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             chkSingleAppCast.visibility = View.VISIBLE
         }
         setupLaserPointerPad()
+        updatePresetButtonUi()
+        refreshTrustedDeviceUi(autoFillTarget = true)
+
+        btnTrustedReconnect.setOnClickListener {
+            val prefs = getSharedPreferences(PREFS_TRUSTED_DEVICES, Context.MODE_PRIVATE)
+            val savedEndpoint = prefs.getString(KEY_TRUSTED_ENDPOINT, null) ?: return@setOnClickListener
+            val savedName = prefs.getString(KEY_TRUSTED_NAME, null)
+            lastSelectedReceiverName = savedName
+            targetInput.setText(savedEndpoint)
+            val pin = pinInput.text.toString().trim()
+            if (PairingAuth.isValidPinFormat(pin) && !isCasting && !pairingInFlight.get()) {
+                requestScreenCaptureConsent()
+            } else {
+                pinInput.requestFocus()
+                statusText.text = "Loaded trusted TV (${savedName ?: savedEndpoint}). Enter TV PIN and tap Start Mirroring."
+            }
+        }
 
         val listView = findViewById<ListView>(R.id.receiverListView)
         listAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, ArrayList())
@@ -166,6 +186,7 @@ class SenderActivity : Activity() {
                     onConnected = { resolved ->
                         runOnUiThread {
                             p2pConnectingMac = null
+                            lastSelectedReceiverName = picked.name
                             targetInput.setText(resolved.asEndpoint())
                             statusText.text = "Wi-Fi Direct Group Owner connected: ${resolved.asEndpoint()}"
                             telemetryText.text = "P2P Group Owner ready (${resolved.asEndpoint()}). Enter TV PIN and tap Start Mirroring."
@@ -181,6 +202,7 @@ class SenderActivity : Activity() {
                 )
                 return@setOnItemClickListener
             }
+            lastSelectedReceiverName = picked.name
             targetInput.setText(picked.asEndpoint())
             if (!picked.pinHint.isNullOrBlank() && PairingAuth.isValidPinFormat(picked.pinHint)) {
                 pinInput.setText(picked.pinHint)
@@ -205,9 +227,12 @@ class SenderActivity : Activity() {
         }
         btnQualityPreset.setOnClickListener {
             currentPreset = when (currentPreset) {
-                ScreenCaptureService.PRESET_AUTO_1080P -> ScreenCaptureService.PRESET_BALANCED_720P
-                ScreenCaptureService.PRESET_BALANCED_720P -> ScreenCaptureService.PRESET_CHEAP_TV_540P
-                else -> ScreenCaptureService.PRESET_AUTO_1080P
+                ScreenCaptureService.PRESET_HIGH_QUALITY,
+                ScreenCaptureService.PRESET_AUTO_1080P -> ScreenCaptureService.PRESET_BALANCED
+                ScreenCaptureService.PRESET_BALANCED,
+                ScreenCaptureService.PRESET_BALANCED_720P -> ScreenCaptureService.PRESET_LOW_LATENCY
+                ScreenCaptureService.PRESET_LOW_LATENCY -> ScreenCaptureService.PRESET_CHEAP_TV_540P
+                else -> ScreenCaptureService.PRESET_HIGH_QUALITY
             }
             updatePresetButtonUi()
             if (isCasting) {
@@ -305,11 +330,46 @@ class SenderActivity : Activity() {
     private fun updatePresetButtonUi() {
         btnQualityPreset.setText(
             when (currentPreset) {
+                ScreenCaptureService.PRESET_HIGH_QUALITY -> R.string.sender_preset_high_quality
+                ScreenCaptureService.PRESET_BALANCED,
                 ScreenCaptureService.PRESET_BALANCED_720P -> R.string.sender_preset_balanced
+                ScreenCaptureService.PRESET_LOW_LATENCY -> R.string.sender_preset_low_latency
                 ScreenCaptureService.PRESET_CHEAP_TV_540P -> R.string.sender_preset_cheap_tv
                 else -> R.string.sender_preset_auto
             }
         )
+    }
+
+    private fun refreshTrustedDeviceUi(autoFillTarget: Boolean = false) {
+        val prefs = getSharedPreferences(PREFS_TRUSTED_DEVICES, Context.MODE_PRIVATE)
+        val savedEndpoint = prefs.getString(KEY_TRUSTED_ENDPOINT, null)
+        val savedName = prefs.getString(KEY_TRUSTED_NAME, null)
+        if (savedEndpoint.isNullOrBlank()) {
+            btnTrustedReconnect.visibility = View.GONE
+            return
+        }
+        val label = if (!savedName.isNullOrBlank() && savedName != savedEndpoint) {
+            "$savedName ($savedEndpoint)"
+        } else {
+            savedEndpoint
+        }
+        btnTrustedReconnect.text = getString(R.string.sender_reconnect_trusted, label)
+        btnTrustedReconnect.visibility = View.VISIBLE
+        if (autoFillTarget && targetInput.text.isNullOrBlank()) {
+            targetInput.setText(savedEndpoint)
+        }
+    }
+
+    private fun saveTrustedDevice(endpoint: String, name: String?) {
+        val cleanName = name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: discoveredReceivers.firstOrNull { it.asEndpoint() == endpoint }?.name
+            ?: endpoint
+        getSharedPreferences(PREFS_TRUSTED_DEVICES, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TRUSTED_ENDPOINT, endpoint)
+            .putString(KEY_TRUSTED_NAME, cleanName)
+            .apply()
+        refreshTrustedDeviceUi(autoFillTarget = false)
     }
 
     private fun syncCastingUi(
@@ -634,6 +694,7 @@ class SenderActivity : Activity() {
             var localPort = 0
             var udpChallenge: WirePacket? = null
             DatagramSocket(0).use { sock ->
+                discovery.bindSocketToLan(sock)
                 localPort = sock.localPort
                 sock.soTimeout = UDP_HELLO_RETRY_MS
                 sock.send(DatagramPacket(helloRaw, helloRaw.size, targetSockAddr))
@@ -696,6 +757,7 @@ class SenderActivity : Activity() {
                     } else {
                         startService(svcIntent)
                     }
+                    saveTrustedDevice(parsed.asEndpoint(), lastSelectedReceiverName)
                     syncCastingUi(true)
                     telemetryText.text = "Streaming (ChaCha20-Poly1305) to ${parsed.asEndpoint()}"
                 } catch (e: Exception) {
@@ -716,10 +778,18 @@ class SenderActivity : Activity() {
         } catch (e: Exception) {
             hs.abort()
             keys?.zeroizeAll()
+            val localIp = discovery.getLocalLanIpv4()
+            val subnetHint = if (localIp != null
+                && localIp.substringBeforeLast('.') != parsed.host.substringBeforeLast('.')
+            ) {
+                " — Different Wi-Fi subnets (phone $localIp vs TV ${parsed.host}); connect both to same Wi-Fi/band or use Browser TV Mode"
+            } else {
+                ""
+            }
             runOnUiThread {
                 btnStartCast.isEnabled = true
                 telemetryText.text =
-                    "Pairing failed (${e.javaClass.simpleName}): ${e.message ?: "no detail"}"
+                    "Pairing failed (${e.javaClass.simpleName}): ${e.message ?: "no detail"}$subnetHint"
             }
         } finally {
             pairingInFlight.set(false)
@@ -733,6 +803,7 @@ class SenderActivity : Activity() {
         helloRaw: ByteArray
     ): PairingAuth.DirectionalKeys {
         Socket().use { tcp ->
+            discovery.bindSocketToLan(tcp)
             tcp.tcpNoDelay = true
             tcp.connect(targetSockAddr, TCP_CONNECT_TIMEOUT_MS)
             tcp.soTimeout = HANDSHAKE_TIMEOUT_MS.toInt()
@@ -889,5 +960,8 @@ class SenderActivity : Activity() {
         private const val TCP_CONNECT_TIMEOUT_MS = 2000
         private const val TCP_PAIR_MAX_FRAME_BYTES = 1280
         private const val LASER_THROTTLE_MS = 16L
+        private const val PREFS_TRUSTED_DEVICES = "trusted_devices_prefs"
+        private const val KEY_TRUSTED_ENDPOINT = "last_trusted_endpoint"
+        private const val KEY_TRUSTED_NAME = "last_trusted_name"
     }
 }

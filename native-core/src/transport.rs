@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -71,6 +72,7 @@ fn seal_packet_in_place(
     lock_or_recover(session).seal_in_place(scratch, inner_len)
 }
 
+#[cfg(unix)]
 fn tune_udp_socket(sock: &UdpSocket) {
     let fd = sock.as_raw_fd();
     let buf_bytes: libc::c_int = 512 * 1024;
@@ -93,9 +95,15 @@ fn tune_udp_socket(sock: &UdpSocket) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
 }
 
+#[cfg(not(unix))]
+fn tune_udp_socket(sock: &UdpSocket) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+}
+
 /// Binds a UDP socket with `SO_REUSEADDR` set BEFORE `bind()` so rebinding port 53515
 /// succeeds cleanly across Wi-Fi/interface transitions without `EADDRINUSE`.
 /// Parses `bind_spec` strictly as a numeric `SocketAddr` (never triggers DNS resolution).
+#[cfg(unix)]
 fn bind_udp_with_reuseaddr(bind_spec: &str) -> Result<UdpSocket, String> {
     let addr = bind_spec
         .trim()
@@ -173,6 +181,17 @@ fn bind_udp_with_reuseaddr(bind_spec: &str) -> Result<UdpSocket, String> {
     }
 
     let sock = unsafe { UdpSocket::from_raw_fd(fd) };
+    tune_udp_socket(&sock);
+    Ok(sock)
+}
+
+#[cfg(not(unix))]
+fn bind_udp_with_reuseaddr(bind_spec: &str) -> Result<UdpSocket, String> {
+    let addr = bind_spec
+        .trim()
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("Invalid literal bind address {bind_spec}: {e}"))?;
+    let sock = UdpSocket::bind(addr).map_err(|e| format!("UDP bind({bind_spec}) failed: {e}"))?;
     tune_udp_socket(&sock);
     Ok(sock)
 }

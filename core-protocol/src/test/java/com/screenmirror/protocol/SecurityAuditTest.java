@@ -41,6 +41,8 @@ public final class SecurityAuditTest {
         run("SEC16_Spake2ActiveMitmOfflineGuessImpossible", SecurityAuditTest::testSpake2ActiveMitmOfflineGuessImpossible);
         run("SEC17_InputEventMalformedPayloadRejected", SecurityAuditTest::testInputEventMalformedPayloadRejected);
         run("SEC18_Spake2LegacyPinDeferredAndCurveBoundaryChecks", SecurityAuditTest::testSpake2LegacyPinDeferredAndCurveBoundaryChecks);
+        run("SEC19_ReplayWindowWraparoundAndConstantTimePinTokenEdgeCases", SecurityAuditTest::testReplayWindowWraparoundAndConstantTimePinTokenEdgeCases);
+        run("SEC20_AdaptivePresetBitrateBoundsAndDegradation", SecurityAuditTest::testAdaptivePresetBitrateBoundsAndDegradation);
 
         System.out.println("========================================");
         System.out.println("SECURITY_AUDIT_TEST SUMMARY: passed=" + passed + ", failed=" + failed);
@@ -732,5 +734,54 @@ public final class SecurityAuditTest {
                 "n * G must be infinity");
         assertTrue(PairingAuth.P256Curve.G.add(PairingAuth.P256Curve.G.negate()).isInfinity(),
                 "G + (-G) must be infinity");
+    }
+
+    private static void testReplayWindowWraparoundAndConstantTimePinTokenEdgeCases() {
+        PairingAuth.ReplayWindow rw = new PairingAuth.ReplayWindow();
+        assertTrue(rw.acceptAuthenticated(Long.MAX_VALUE - 2L, true), "MAX_VALUE - 2 accepted");
+        assertTrue(rw.acceptAuthenticated(Long.MAX_VALUE, true), "MAX_VALUE accepted");
+        assertTrue(!rw.acceptAuthenticated(Long.MAX_VALUE + 1L, true),
+                "uint64/int64 wraparound to MIN_VALUE must be rejected");
+        assertTrue(!rw.acceptAuthenticated(Long.MAX_VALUE - 64L, true),
+                "nonce at exact window edge -64 must be rejected");
+        assertTrue(rw.acceptAuthenticated(Long.MAX_VALUE - 63L, true),
+                "nonce at exact window edge -63 must be accepted once");
+        assertTrue(!rw.acceptAuthenticated(Long.MAX_VALUE - 63L, true),
+                "replayed -63 edge nonce must be rejected");
+
+        PairingAuth auth = new PairingAuth();
+        String pin = auth.rotatePairingSecret();
+        byte[] nonce = new byte[] { 1, 3, 5, 7, 9, 11, 13, 15 };
+        byte[] proof = PairingAuth.computePinProof(pin, nonce);
+        for (int idx : new int[] { 0, 15, 31 }) {
+            byte[] flipped = Arrays.copyOf(proof, proof.length);
+            flipped[idx] ^= 0x01;
+            assertTrue(!PairingAuth.verifyPinProof(proof, flipped),
+                    "single-bit flip at byte " + idx + " must be rejected");
+        }
+        assertTrue(!PairingAuth.verifyPinProof(null, proof), "null expected proof must return false");
+        assertTrue(auth.verifyPin(pin + "\0", 1000L) == null, "NUL-suffixed PIN must be rejected");
+        assertTrue(auth.verifyPin("000000", 1001L) == null, "all-zero PIN must be rejected");
+    }
+
+    private static void testAdaptivePresetBitrateBoundsAndDegradation() {
+        assertTrue(AdaptiveController.MAX_BITRATE_BPS == 20_000_000, "MAX_BITRATE_BPS must be 20 Mbps");
+        for (AdaptiveController.QualityPreset preset : AdaptiveController.QualityPreset.values()) {
+            AdaptiveController ctrl = new AdaptiveController();
+            ctrl.setQualityPreset(preset);
+            AdaptiveController.EncoderProfile p = ctrl.currentProfile();
+            assertTrue(p.bitrateBps >= preset.minBitrateBps && p.bitrateBps <= preset.maxBitrateBps,
+                    "initial bitrate within preset bounds for " + preset);
+            for (int i = 0; i < 30; i++) {
+                p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+            }
+            assertTrue(p.bitrateBps == preset.maxBitrateBps,
+                    "clean link must cap at preset maxBitrateBps for " + preset);
+            for (int i = 0; i < 30; i++) {
+                p = ctrl.update(150.0, 0.10, 0.20, 3, 0);
+            }
+            assertTrue(p.bitrateBps == preset.minBitrateBps,
+                    "congested link must floor at preset minBitrateBps for " + preset);
+        }
     }
 }

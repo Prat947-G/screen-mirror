@@ -187,7 +187,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
         if (!running.get() || len <= 0 || len > pcm16.size) return
         var hasViewer = false
         for (viewer in viewers) {
-            if (viewer.authenticated && !viewer.closed.get()) {
+            if (viewer.authenticated && viewer.audioEnabled && !viewer.closed.get()) {
                 hasViewer = true
                 break
             }
@@ -197,7 +197,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
         tagged[0] = FRAME_TAG_AUDIO
         System.arraycopy(pcm16, 0, tagged, 1, len)
         for (viewer in viewers) {
-            if (viewer.authenticated && !viewer.closed.get()) {
+            if (viewer.authenticated && viewer.audioEnabled && !viewer.closed.get()) {
                 viewer.enqueueAudioFrame(tagged)
             }
         }
@@ -462,12 +462,17 @@ class BrowserMirrorServer @JvmOverloads constructor(
     }
 
     private fun sendViewerHtml(output: OutputStream) {
-        val body = VIEWER_HTML.toByteArray(StandardCharsets.UTF_8)
+        val nonceRaw = ByteArray(16)
+        rng.nextBytes(nonceRaw)
+        val nonce = toHex(nonceRaw)
+        val body = VIEWER_HTML.replace("__CSP_NONCE__", nonce).toByteArray(StandardCharsets.UTF_8)
         val header = buildString {
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: text/html; charset=utf-8\r\n")
             append("Content-Length: ").append(body.size).append("\r\n")
-            append("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n")
+            append("Content-Security-Policy: default-src 'none'; script-src 'nonce-").append(nonce)
+                .append("'; style-src 'nonce-").append(nonce)
+                .append("'; img-src blob: data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n")
             append("X-Content-Type-Options: nosniff\r\n")
             append("X-Frame-Options: DENY\r\n")
             append("Referrer-Policy: no-referrer\r\n")
@@ -614,6 +619,8 @@ class BrowserMirrorServer @JvmOverloads constructor(
         val closed = AtomicBoolean(false)
         @Volatile
         var authenticated = false
+        @Volatile
+        var audioEnabled = false
 
         private val frameLock = Object()
         private var pendingJpeg: ByteArray? = null
@@ -634,7 +641,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
 
         fun enqueueAudioFrame(taggedPcm: ByteArray) {
             synchronized(frameLock) {
-                if (closed.get() || !authenticated) return
+                if (closed.get() || !authenticated || !audioEnabled) return
                 if (pendingAudio.size >= MAX_PENDING_AUDIO_FRAMES) {
                     pendingAudio.removeFirst()
                 }
@@ -746,7 +753,21 @@ class BrowserMirrorServer @JvmOverloads constructor(
             } catch (_: Exception) {
                 return
             }
-            if (obj.optString("type") != "auth") return
+            val msgType = obj.optString("type")
+            if (msgType == "audio") {
+                if (!authenticated) return
+                val enabledVal = obj.opt("enabled")
+                if (enabledVal is Boolean) {
+                    audioEnabled = enabledVal
+                    if (!enabledVal) {
+                        synchronized(frameLock) {
+                            pendingAudio.clear()
+                        }
+                    }
+                }
+                return
+            }
+            if (msgType != "auth") return
 
             val pin = if (obj.has("pin")) obj.optString("pin", "") else null
             val token = if (obj.has("token")) obj.optString("token", "") else null
@@ -904,6 +925,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             authenticated = false
+            audioEnabled = false
             val wt: Thread?
             synchronized(frameLock) {
                 pendingJpeg = null
@@ -970,7 +992,7 @@ class BrowserMirrorServer @JvmOverloads constructor(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ScreenMirror Browser TV</title>
-<style>
+<style nonce="__CSP_NONCE__">
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#050811;color:#f8fafc;font-family:sans-serif;height:100vh;display:flex;align-items:center;justify-content:center;overflow:hidden}
 #card{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:24px;width:320px;text-align:center}
@@ -998,7 +1020,7 @@ button{width:100%;padding:10px;font-size:15px;border:0;border-radius:8px;backgro
 <canvas id="cv"></canvas>
 <button id="au" type="button">Audio: OFF</button>
 <button id="fs" type="button">Fullscreen</button>
-<script>
+<script nonce="__CSP_NONCE__">
 (function(){
 var card=document.getElementById('card'),st=document.getElementById('st'),pin=document.getElementById('pin'),
 cv=document.getElementById('cv'),ctx=cv.getContext('2d'),au=document.getElementById('au'),fs=document.getElementById('fs'),
@@ -1042,7 +1064,7 @@ if(tok){ws.send(JSON.stringify({type:'auth',token:tok}));}
 ws.onmessage=function(e){
 if(typeof e.data==='string'){
 try{var m=JSON.parse(e.data);
-if(m.type==='auth_ok'){tok=m.token||'';card.style.display='none';cv.style.display='block';au.style.display='block';fs.style.display='block';}
+if(m.type==='auth_ok'){tok=m.token||'';card.style.display='none';cv.style.display='block';au.style.display='block';fs.style.display='block';if(aOn&&ws&&ws.readyState===1){ws.send(JSON.stringify({type:'audio',enabled:true}));}}
 else if(m.type==='locked'){var s=m.remainingSec||Math.ceil((m.remainingMs||0)/1000);setStatus('Locked out ('+s+'s)');}
 else if(m.type==='auth_err'){setStatus('Wrong PIN');}}catch(_){}
 }else if(e.data instanceof ArrayBuffer&&e.data.byteLength>1){
@@ -1069,6 +1091,7 @@ au.textContent='Audio: ON';au.style.background='#0284c7';
 }else{
 au.textContent='Audio: OFF';au.style.background='#334155';
 }
+if(ws&&ws.readyState===1){ws.send(JSON.stringify({type:'audio',enabled:aOn}));}
 });
 fs.addEventListener('click',function(){if(document.documentElement.requestFullscreen){document.documentElement.requestFullscreen();}});
 connect();

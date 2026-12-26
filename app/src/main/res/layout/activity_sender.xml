@@ -134,6 +134,19 @@
             android:orientation="vertical"
             android:padding="14dp">
 
+            <Button
+                android:id="@+id/btnTrustedReconnect"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginBottom="10dp"
+                android:background="@drawable/btn_focusable"
+                android:focusable="true"
+                android:textAllCaps="false"
+                android:textColor="#38BDF8"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
             <EditText
                 android:id="@+id/inputTargetUri"
                 android:layout_width="match_parent"

@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 [dependencies]
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 jni = "0.21"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [profile.release]

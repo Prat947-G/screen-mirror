@@ -14,8 +14,39 @@ package com.screenmirror.protocol;
 public final class AdaptiveController {
 
     public static final int MIN_BITRATE_BPS = 800_000;
-    public static final int MAX_BITRATE_BPS = 12_000_000;
+    public static final int MAX_BITRATE_BPS = 20_000_000;
     public static final int DEFAULT_BITRATE_BPS = 6_000_000;
+
+    public enum QualityPreset {
+        LOW_LATENCY(800_000, 12_000_000, 6_000_000, 12, 20.0, 45.0, false),
+        BALANCED(800_000, 16_000_000, 6_000_000, 8, 28.0, 60.0, false),
+        HIGH_QUALITY(800_000, 20_000_000, 12_000_000, 8, 35.0, 75.0, true);
+
+        public final int minBitrateBps;
+        public final int maxBitrateBps;
+        public final int defaultBitrateBps;
+        public final int baseFecGroupSize;
+        public final double mildRttThresholdMs;
+        public final double heavyRttThresholdMs;
+        public final boolean preferHevc;
+
+        QualityPreset(
+                int minBitrateBps,
+                int maxBitrateBps,
+                int defaultBitrateBps,
+                int baseFecGroupSize,
+                double mildRttThresholdMs,
+                double heavyRttThresholdMs,
+                boolean preferHevc) {
+            this.minBitrateBps = minBitrateBps;
+            this.maxBitrateBps = maxBitrateBps;
+            this.defaultBitrateBps = defaultBitrateBps;
+            this.baseFecGroupSize = baseFecGroupSize;
+            this.mildRttThresholdMs = mildRttThresholdMs;
+            this.heavyRttThresholdMs = heavyRttThresholdMs;
+            this.preferHevc = preferHevc;
+        }
+    }
 
     public static final class ResolutionTier {
         public final int width;
@@ -42,6 +73,7 @@ public final class AdaptiveController {
         public final int fecGroupSize;
         public final boolean resolutionChanged;
         public final boolean fpsChanged;
+        public final boolean preferHevc;
 
         public EncoderProfile(
                 int bitrateBps,
@@ -50,7 +82,7 @@ public final class AdaptiveController {
                 int height,
                 int fecGroupSize,
                 boolean resolutionChanged) {
-            this(bitrateBps, targetFps, width, height, fecGroupSize, resolutionChanged, false);
+            this(bitrateBps, targetFps, width, height, fecGroupSize, resolutionChanged, false, false);
         }
 
         public EncoderProfile(
@@ -61,6 +93,18 @@ public final class AdaptiveController {
                 int fecGroupSize,
                 boolean resolutionChanged,
                 boolean fpsChanged) {
+            this(bitrateBps, targetFps, width, height, fecGroupSize, resolutionChanged, fpsChanged, false);
+        }
+
+        public EncoderProfile(
+                int bitrateBps,
+                int targetFps,
+                int width,
+                int height,
+                int fecGroupSize,
+                boolean resolutionChanged,
+                boolean fpsChanged,
+                boolean preferHevc) {
             this.bitrateBps = bitrateBps;
             this.targetFps = targetFps;
             this.width = width;
@@ -68,9 +112,11 @@ public final class AdaptiveController {
             this.fecGroupSize = fecGroupSize;
             this.resolutionChanged = resolutionChanged;
             this.fpsChanged = fpsChanged;
+            this.preferHevc = preferHevc;
         }
     }
 
+    private QualityPreset qualityPreset = QualityPreset.BALANCED;
     private int bitrateBps = DEFAULT_BITRATE_BPS;
     private int targetFps = 60;
     private int tierIndex = 2; // 1080p
@@ -83,7 +129,25 @@ public final class AdaptiveController {
 
     private double rttEwmaMs = 5.0;
     private int cleanIntervals = 0;
+    private int congestedIntervalsAt60Fps = 0;
     private int congestedIntervalsAt30Fps = 0;
+
+    public synchronized void setQualityPreset(QualityPreset preset) {
+        if (preset == null) {
+            throw new IllegalArgumentException("QualityPreset must not be null");
+        }
+        this.qualityPreset = preset;
+        this.bitrateBps = Math.max(preset.minBitrateBps,
+                Math.min(preset.maxBitrateBps, preset.defaultBitrateBps));
+        this.fecGroupSize = preset.baseFecGroupSize;
+        this.cleanIntervals = 0;
+        this.congestedIntervalsAt60Fps = 0;
+        this.congestedIntervalsAt30Fps = 0;
+    }
+
+    public synchronized QualityPreset getQualityPreset() {
+        return qualityPreset;
+    }
 
     public synchronized void setSourceDimensions(int width, int height) {
         if (width > 0 && height > 0) {
@@ -128,7 +192,15 @@ public final class AdaptiveController {
 
     public synchronized EncoderProfile currentProfile() {
         ResolutionTier t = resolveCurrentTier();
-        return new EncoderProfile(bitrateBps, targetFps, t.width, t.height, fecGroupSize, false, false);
+        return new EncoderProfile(
+                bitrateBps,
+                targetFps,
+                t.width,
+                t.height,
+                fecGroupSize,
+                false,
+                false,
+                qualityPreset.preferHevc);
     }
 
     /**
@@ -160,20 +232,34 @@ public final class AdaptiveController {
 
         boolean severeThermal = thermalStatus >= 3;
         boolean moderateThermal = thermalStatus == 2;
-        boolean heavyCongestion = safeLoss > 0.03 || safeNack >= 2 || rttEwmaMs > 60.0 || severeThermal;
-        boolean mildCongestion = !heavyCongestion && (safeLoss > 0.005 || safeFec > 0.05 || rttEwmaMs > 28.0 || moderateThermal);
+        boolean heavyCongestion = safeLoss > 0.03
+                || safeNack >= 2
+                || rttEwmaMs > qualityPreset.heavyRttThresholdMs
+                || severeThermal;
+        boolean mildCongestion = !heavyCongestion
+                && (safeLoss > 0.005
+                || safeFec > 0.05
+                || rttEwmaMs > qualityPreset.mildRttThresholdMs
+                || moderateThermal);
 
         ResolutionTier prevTier = resolveCurrentTier();
         int prevFps = targetFps;
 
         if (heavyCongestion) {
             cleanIntervals = 0;
-            bitrateBps = Math.max(MIN_BITRATE_BPS, (int) (bitrateBps * 0.75));
+            bitrateBps = Math.max(qualityPreset.minBitrateBps, (int) (bitrateBps * 0.75));
 
             // Always step FPS 60 -> 30 BEFORE scaling resolution
             if (targetFps > 30) {
-                targetFps = 30;
-                congestedIntervalsAt30Fps = 0;
+                congestedIntervalsAt60Fps++;
+                boolean hold60ForLowLatency = qualityPreset == QualityPreset.LOW_LATENCY
+                        && !severeThermal
+                        && congestedIntervalsAt60Fps < 2;
+                if (!hold60ForLowLatency) {
+                    targetFps = 30;
+                    congestedIntervalsAt60Fps = 0;
+                    congestedIntervalsAt30Fps = 0;
+                }
             } else {
                 congestedIntervalsAt30Fps++;
                 if ((congestedIntervalsAt30Fps >= 2 || severeThermal) && tierIndex > 0) {
@@ -183,18 +269,22 @@ public final class AdaptiveController {
             }
         } else if (mildCongestion) {
             cleanIntervals = 0;
-            bitrateBps = Math.max(MIN_BITRATE_BPS, (int) (bitrateBps * 0.90));
+            congestedIntervalsAt60Fps = 0;
+            bitrateBps = Math.max(qualityPreset.minBitrateBps, (int) (bitrateBps * 0.90));
             if (moderateThermal && targetFps > 30) {
                 targetFps = 30;
             }
         } else {
             // Healthy link: step bitrate up first, then restore FPS, then resolution
+            congestedIntervalsAt60Fps = 0;
             congestedIntervalsAt30Fps = 0;
             cleanIntervals++;
 
+            int fpsRestoreMinBitrate = qualityPreset == QualityPreset.LOW_LATENCY ? 2_500_000 : 3_500_000;
+            int fpsRestoreMinClean = qualityPreset == QualityPreset.LOW_LATENCY ? 2 : 4;
             if (cleanIntervals >= 2 && thermalStatus <= 1) {
-                bitrateBps = Math.min(MAX_BITRATE_BPS, bitrateBps + 500_000);
-                if (targetFps < 60 && bitrateBps >= 3_500_000 && cleanIntervals >= 4) {
+                bitrateBps = Math.min(qualityPreset.maxBitrateBps, bitrateBps + 500_000);
+                if (targetFps < 60 && bitrateBps >= fpsRestoreMinBitrate && cleanIntervals >= fpsRestoreMinClean) {
                     targetFps = 60;
                 } else if (tierIndex < maxTierIndex && bitrateBps >= 5_000_000 && cleanIntervals >= 6) {
                     tierIndex++;
@@ -203,7 +293,6 @@ public final class AdaptiveController {
             }
         }
 
-        // Keep fecGroupSize = 8 unless fecRepairRate > 5% or lossRatio > 3%
         fecGroupSize = selectFecGroupSize(safeLoss, safeFec, heavyCongestion);
 
         ResolutionTier tier = resolveCurrentTier();
@@ -214,10 +303,41 @@ public final class AdaptiveController {
                 tier.height,
                 fecGroupSize,
                 tier.width != prevTier.width || tier.height != prevTier.height,
-                targetFps != prevFps);
+                targetFps != prevFps,
+                qualityPreset.preferHevc);
     }
 
     private int selectFecGroupSize(double safeLoss, double safeFec, boolean heavyCongestion) {
+        if (qualityPreset == QualityPreset.LOW_LATENCY) {
+            if (safeLoss > 0.03) {
+                return 6;
+            }
+            if (safeFec > 0.05) {
+                if (fecGroupSize > 8) {
+                    return 8;
+                }
+                if (heavyCongestion || safeFec > 0.10) {
+                    return 6;
+                }
+                return 8;
+            }
+            return 12;
+        }
+        if (qualityPreset == QualityPreset.HIGH_QUALITY) {
+            if (safeLoss > 0.03) {
+                return 6;
+            }
+            if (safeFec > 0.05) {
+                if (fecGroupSize > 6) {
+                    return 6;
+                }
+                if (heavyCongestion || safeFec > 0.10) {
+                    return 4;
+                }
+                return 6;
+            }
+            return 8;
+        }
         if (safeLoss > 0.03) {
             return 4;
         }

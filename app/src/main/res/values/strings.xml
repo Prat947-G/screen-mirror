@@ -20,9 +20,12 @@
     <string name="sender_laser_hide">Hide</string>
     <string name="sender_mute_audio">Mute Audio</string>
     <string name="sender_unmute_audio">Unmute Audio</string>
+    <string name="sender_preset_high_quality">Preset: High Quality 1080p60</string>
     <string name="sender_preset_auto">Preset: Auto 1080p</string>
-    <string name="sender_preset_balanced">Preset: Balanced 720p</string>
+    <string name="sender_preset_balanced">Preset: Balanced</string>
+    <string name="sender_preset_low_latency">Preset: Low Latency</string>
     <string name="sender_preset_cheap_tv">Preset: Cheap-TV H.264 540p</string>
+    <string name="sender_reconnect_trusted">1-Tap Reconnect: %1$s</string>
     <string name="sender_start_cast">Start Mirroring</string>
     <string name="sender_stop_cast">Stop Mirroring</string>
     <string name="sender_record_mp4">Record MP4</string>

@@ -181,12 +181,6 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         btnToggleQrPin = findViewById(R.id.btnToggleQrPin)
 
         discovery = DiscoveryManager(this)
-        Thread({
-            try {
-                PairingAuth.prewarm()
-            } catch (_: Throwable) {
-            }
-        }, "sm-tv-prewarm").start()
         surfaceView.holder.addCallback(this)
         (surfaceView.parent as? View)?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (hasVideoDimensions) {
@@ -249,9 +243,16 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         discovery.unregisterTvService()
         discovery.stopWatchingNetwork()
         teardownMediaAndTransport()
+        ivPairingQr.setImageBitmap(null)
+        currentQrBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+        currentQrBitmap = null
+        lastQrPayload = null
     }
 
     override fun onDestroy() {
+        surfaceView.holder.removeCallback(this)
         ivPairingQr.setImageBitmap(null)
         currentQrBitmap?.let {
             if (!it.isRecycled) it.recycle()

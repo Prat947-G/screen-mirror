@@ -114,6 +114,7 @@ fn deliver_byte_callback(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_frame_or_direct(
     vm: &JavaVM,
     callback: &GlobalRef,

@@ -46,11 +46,13 @@ public final class QaEdgeCaseTest {
         run("D3_AdaptiveControllerInfinityAndNaNRttResilience", QaEdgeCaseTest::testAdaptiveControllerInfinityAndNaNRttResilience);
         run("D4_AdaptiveControllerFecRepairThresholdAndStepping", QaEdgeCaseTest::testAdaptiveControllerFecRepairThresholdAndStepping);
         run("D5_AdaptiveControllerOrientationAwareScalingAndPresetCap", QaEdgeCaseTest::testAdaptiveControllerOrientationAwareScalingAndPresetCap);
+        run("D6_AdaptiveControllerQualityPresetsAnd20MbpsBounds", QaEdgeCaseTest::testAdaptiveControllerQualityPresetsAnd20MbpsBounds);
 
         run("E1_PairingAuthLockoutExpiryAndRotation", QaEdgeCaseTest::testPairingAuthLockoutExpiryAndRotation);
         run("E2_PairingAuthReplayWindowBoundariesAndWrap", QaEdgeCaseTest::testPairingAuthReplayWindowBoundariesAndWrap);
         run("E3_PairingAuthPerPeerLockoutIsolationAndBounds", QaEdgeCaseTest::testPairingAuthPerPeerLockoutIsolationAndBounds);
         run("E4_P256ArithmeticAndSpake2RoundTrip", QaEdgeCaseTest::testP256ArithmeticAndSpake2RoundTrip);
+        run("E5_ReplayWindowWraparoundAndConstantTimePinEdgeCases", QaEdgeCaseTest::testReplayWindowWraparoundAndConstantTimePinEdgeCases);
 
         System.out.println("========================================");
         System.out.println("QA_EDGE_CASE_TEST SUMMARY: passed=" + passed + ", failed=" + failed + ", total=" + (passed + failed));
@@ -615,12 +617,13 @@ public final class QaEdgeCaseTest {
         assertTrue(p.width == 960 && p.height == 540 && p.targetFps == 30 && p.bitrateBps == AdaptiveController.MIN_BITRATE_BPS,
                 "expected 540p30 at MIN_BITRATE_BPS");
 
-        // Sustained healthy recovery back to 1080p60 @ MAX_BITRATE_BPS
+        // Sustained healthy recovery back to 1080p60 @ BALANCED max (16 Mbps)
         for (int i = 0; i < 40; i++) {
             p = ctrl.update(4.0, 0.0, 0.0, 0, 0);
         }
-        assertTrue(p.width == 1920 && p.height == 1080 && p.targetFps == 60 && p.bitrateBps == AdaptiveController.MAX_BITRATE_BPS,
-                "expected full recovery to 1080p60 at MAX_BITRATE_BPS");
+        assertTrue(p.width == 1920 && p.height == 1080 && p.targetFps == 60
+                && p.bitrateBps == AdaptiveController.QualityPreset.BALANCED.maxBitrateBps,
+                "expected full recovery to 1080p60 at BALANCED maxBitrateBps");
 
         // Oscillation stress (alternating heavy/clean ticks)
         for (int i = 0; i < 100; i++) {
@@ -731,6 +734,57 @@ public final class QaEdgeCaseTest {
             capped = ctrl.update(4.0, 0.0, 0.0, 0, 0);
         }
         assertTrue(capped.width == 576 && capped.height == 1280, "preset cap must prevent upscaling above 720p");
+    }
+
+    private static void testAdaptiveControllerQualityPresetsAnd20MbpsBounds() {
+        assertTrue(AdaptiveController.MAX_BITRATE_BPS == 20_000_000, "MAX_BITRATE_BPS must be 20_000_000");
+
+        AdaptiveController ctrl = new AdaptiveController();
+        assertTrue(ctrl.getQualityPreset() == AdaptiveController.QualityPreset.BALANCED,
+                "default preset must be BALANCED");
+        assertThrows(IllegalArgumentException.class, () -> ctrl.setQualityPreset(null),
+                "null QualityPreset must throw");
+
+        // LOW_LATENCY: 800k..12M, fecGroupSize=12, tighter RTT threshold, holds 60fps on single spike
+        ctrl.setQualityPreset(AdaptiveController.QualityPreset.LOW_LATENCY);
+        assertTrue(ctrl.getQualityPreset() == AdaptiveController.QualityPreset.LOW_LATENCY, "preset LOW_LATENCY");
+        assertTrue(ctrl.currentProfile().fecGroupSize == 12, "LOW_LATENCY base fecGroupSize must be 12");
+        assertTrue(!ctrl.currentProfile().preferHevc, "LOW_LATENCY must not force preferHevc");
+
+        AdaptiveController.EncoderProfile pLow = ctrl.currentProfile();
+        for (int i = 0; i < 20; i++) {
+            pLow = ctrl.update(5.0, 0.0, 0.0, 0, 0);
+        }
+        assertTrue(pLow.bitrateBps == 12_000_000 && pLow.fecGroupSize == 12,
+                "LOW_LATENCY must cap at 12 Mbps with fecGroupSize 12");
+
+        // Single heavy tick holds 60fps in LOW_LATENCY; second consecutive heavy tick drops to 30fps
+        pLow = ctrl.update(100.0, 0.05, 0.0, 2, 0);
+        assertTrue(pLow.targetFps == 60, "LOW_LATENCY must hold 60fps on single transient spike");
+        pLow = ctrl.update(100.0, 0.05, 0.0, 2, 0);
+        assertTrue(pLow.targetFps == 30, "LOW_LATENCY must drop to 30fps on sustained congestion");
+
+        // HIGH_QUALITY: starts at 12M, ramps to 20M, preferHevc=true, fecGroupSize=6 on loss
+        ctrl.setQualityPreset(AdaptiveController.QualityPreset.HIGH_QUALITY);
+        AdaptiveController.EncoderProfile pHigh = ctrl.currentProfile();
+        assertTrue(pHigh.bitrateBps == 12_000_000 && pHigh.preferHevc,
+                "HIGH_QUALITY must start at 12 Mbps and preferHevc=true");
+        for (int i = 0; i < 25; i++) {
+            pHigh = ctrl.update(4.0, 0.0, 0.0, 0, 0);
+        }
+        assertTrue(pHigh.bitrateBps == 20_000_000,
+                "HIGH_QUALITY must reach 20_000_000 bps, got " + pHigh.bitrateBps);
+
+        AdaptiveController.EncoderProfile pHighLoss = ctrl.update(4.0, 0.04, 0.0, 0, 0);
+        assertTrue(pHighLoss.fecGroupSize == 6,
+                "HIGH_QUALITY must use fecGroupSize 6 on loss, got " + pHighLoss.fecGroupSize);
+
+        for (int i = 0; i < 25; i++) {
+            pHigh = ctrl.update(120.0, 0.10, 0.2, 3, 0);
+        }
+        assertTrue(pHigh.bitrateBps == AdaptiveController.MIN_BITRATE_BPS
+                && pHigh.width == 960 && pHigh.height == 540 && pHigh.targetFps == 30,
+                "HIGH_QUALITY must still degrade to 540p30 floor under severe congestion");
     }
 
     // ---- Group E: PairingAuth ----
@@ -963,5 +1017,29 @@ public final class QaEdgeCaseTest {
         byte[] mmProof = mismatchTx.processChallengeAndCreateAuth(pin, mmChal);
         assertTrue(rx.handleClientAuthProof("192.168.1.79:51000", mmProof, 7005L) == null,
                 "mismatched blinding PIN vs confirmation PIN must fail authentication");
+    }
+
+    private static void testReplayWindowWraparoundAndConstantTimePinEdgeCases() {
+        PairingAuth.ReplayWindow rw = new PairingAuth.ReplayWindow();
+        assertTrue(rw.accept(Long.MAX_VALUE), "MAX_VALUE accepted");
+        assertTrue(!rw.accept(Long.MAX_VALUE + 1L), "signed wraparound MAX_VALUE+1 (MIN_VALUE) must be rejected");
+        assertTrue(!rw.accept(0L), "0 must be rejected");
+        assertTrue(rw.getHighestNonce() == Long.MAX_VALUE, "highestNonce must remain MAX_VALUE");
+
+        PairingAuth auth = new PairingAuth();
+        String pin = auth.rotatePairingSecret();
+        assertTrue(auth.verifyPin("", 100L) == null, "empty PIN rejected");
+        assertTrue(auth.verifyPin("000000", 101L) == null, "000000 PIN rejected");
+        assertTrue(auth.verifyPin(pin + " ", 102L) == null, "PIN with trailing space rejected");
+        assertTrue(auth.verifyPin(pin.substring(0, 5), 103L) == null, "5-digit PIN prefix rejected");
+        assertTrue(auth.verifyPin(pin, 104L) != null, "exact PIN accepted before lockout");
+
+        byte[] nonce = new byte[] { 9, 8, 7, 6, 5, 4, 3, 2 };
+        byte[] expected = PairingAuth.computePinProof(pin, nonce);
+        byte[] firstByteDiff = Arrays.copyOf(expected, expected.length);
+        firstByteDiff[0] ^= 0x80;
+        assertTrue(!PairingAuth.verifyPinProof(expected, firstByteDiff), "first-byte difference rejected");
+        assertTrue(!PairingAuth.verifyPinProof(expected, Arrays.copyOf(expected, 31)), "31-byte truncated proof rejected");
+        assertTrue(!PairingAuth.verifyPinProof(expected, Arrays.copyOf(expected, 33)), "33-byte extended proof rejected");
     }
 }
