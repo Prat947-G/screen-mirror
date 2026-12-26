@@ -27,7 +27,7 @@
     <string name="sender_preset_balanced">Preset: Balanced</string>
     <string name="sender_preset_low_latency">Preset: Low Latency</string>
     <string name="sender_preset_cheap_tv">Preset: Cheap-TV H.264 540p</string>
-    <string name="sender_reconnect_trusted">1-Tap Reconnect: %1$s</string>
+    <string name="sender_reconnect_trusted">Fill Last TV: %1$s</string>
     <string name="sender_start_cast">Start Mirroring</string>
     <string name="sender_stop_cast">Stop Mirroring</string>
     <string name="sender_record_mp4">Record MP4</string>

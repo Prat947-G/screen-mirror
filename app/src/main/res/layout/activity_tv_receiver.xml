@@ -187,5 +187,16 @@
                 android:textColor="#FCA5A5"
                 android:textSize="12sp" />
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/tvRemoteHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:ellipsize="end"
+            android:singleLine="true"
+            android:text="Remote: OK = Fit/Fill • ↑/↓ = Volume • INFO = Stats • BACK = Menu"
+            android:textColor="#94A3B8"
+            android:textSize="11sp" />
     </LinearLayout>
 </FrameLayout>

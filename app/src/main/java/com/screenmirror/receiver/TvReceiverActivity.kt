@@ -113,6 +113,7 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
 
     private var lastFrameCount = 0L
     private var lastStatsTimeMs = monotonicMs()
+    private var volumeHudUntilMs = 0L
 
     private val autoHideHudTask = Runnable {
         if (streamingActive) {
@@ -295,9 +296,13 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             toggleFitMode()
             return true
         }
-        if (keyCode == KeyEvent.KEYCODE_BACK && streamingActive && pairingOverlay.visibility != View.VISIBLE) {
-            pairingOverlay.visibility = View.VISIBLE
-            findViewById<Button>(R.id.btnDisconnectTv).requestFocus()
+        if (keyCode == KeyEvent.KEYCODE_BACK && streamingActive) {
+            if (pairingOverlay.visibility == View.VISIBLE) {
+                pairingOverlay.visibility = View.GONE
+            } else {
+                pairingOverlay.visibility = View.VISIBLE
+                findViewById<Button>(R.id.btnDisconnectTv).requestFocus()
+            }
             return true
         }
         if (streamingActive && pairingOverlay.visibility != View.VISIBLE) {
@@ -373,6 +378,7 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             .putFloat(KEY_TV_VOLUME, rounded)
             .apply()
         val pct = (rounded * 100f).roundToInt()
+        volumeHudUntilMs = monotonicMs() + 2500L
         tvTelemetryHud.text = "Volume: $pct%"
         tvTelemetryHud.visibility = View.VISIBLE
         mainHandler.removeCallbacks(autoHideHudTask)
@@ -404,6 +410,7 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
         streamingActive = false
         streamWarningShown = false
         hasVideoDimensions = false
+        fitMode = true
         hudVisible = false
         mainHandler.removeCallbacks(autoHideHudTask)
         tvTelemetryHud.visibility = View.GONE
@@ -1009,6 +1016,8 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             decoder = null
             audioReceiver?.stopAndRelease()
             audioReceiver = null
+            lastFrameCount = 0L
+            lastStatsTimeMs = monotonicMs()
             mainHandler.post {
                 if (::laserPointerView.isInitialized) {
                     laserPointerView.clearPointer()
@@ -1018,11 +1027,12 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateHud() {
+        if (monotonicMs() < volumeHudUntilMs) return
         val snap = engine?.getTelemetry() ?: return
         val dec = decoder ?: return
         val now = monotonicMs()
         val elapsedSec = ((now - lastStatsTimeMs).coerceAtLeast(1L)) / 1000.0
-        val framesDelta = dec.decodedFrameCount - lastFrameCount
+        val framesDelta = (dec.decodedFrameCount - lastFrameCount).coerceAtLeast(0L)
         lastFrameCount = dec.decodedFrameCount
         lastStatsTimeMs = now
         val fps = (framesDelta / elapsedSec).toInt()

@@ -214,11 +214,32 @@ class BrowserMirrorServer @JvmOverloads constructor(
         serverSocket = null
         boundPort = 0
 
-        synchronized(viewersLock) {
-            for (v in viewers) {
-                v.close()
+        val snapshot = synchronized(viewersLock) {
+            viewers.toList().also { viewers.clear() }
+        }
+        if (snapshot.isNotEmpty()) {
+            val closeThread = Thread({
+                for (v in snapshot) {
+                    try {
+                        v.closeWithCode(1000, "Cast stopped")
+                    } catch (_: Exception) {
+                    }
+                }
+            }, "sm-browser-close").apply {
+                isDaemon = true
+                start()
             }
-            viewers.clear()
+            try {
+                closeThread.join(150L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            for (v in snapshot) {
+                try {
+                    v.close()
+                } catch (_: Exception) {
+                }
+            }
         }
 
         clientExecutor?.shutdownNow()
@@ -1025,7 +1046,7 @@ button:focus{outline:3px solid #38bdf8;opacity:1}
 (function(){
 var card=document.getElementById('card'),st=document.getElementById('st'),pin=document.getElementById('pin'),
 cv=document.getElementById('cv'),ctx=cv.getContext('2d'),au=document.getElementById('au'),fs=document.getElementById('fs'),
-ws=null,tok='',busy=false,pending=null,actx=null,aOn=false,aNext=0;
+ws=null,tok='',retries=0,busy=false,pending=null,actx=null,aOn=false,aNext=0;
 function setStatus(m){st.textContent=m;}
 function drawBlob(b){
 if(busy){pending=b;return;}
@@ -1059,6 +1080,7 @@ var proto=location.protocol==='https:'?'wss://':'ws://';
 ws=new WebSocket(proto+location.host+'/ws');
 ws.binaryType='arraybuffer';
 ws.onopen=function(){
+retries=0;
 setStatus(tok?'Re-authenticating...':'Connected. Enter PIN.');
 if(tok){ws.send(JSON.stringify({type:'auth',token:tok}));}
 };
@@ -1074,7 +1096,13 @@ if(tag===1){drawBlob(new Blob([e.data.slice(1)],{type:'image/jpeg'}));}
 else if(tag===2){playPcm(e.data);}
 }
 };
-ws.onclose=function(){setStatus('Disconnected. Retrying...');setTimeout(connect,1500);};
+ws.onclose=function(e){
+if(e.code===1000||e.code===1001||e.wasClean||retries>=5){
+tok='';cv.style.display='none';au.style.display='none';fs.style.display='none';card.style.display='block';
+setStatus('Cast ended. Reload to reconnect.');return;
+}
+retries++;setStatus('Disconnected. Retrying ('+retries+'/5)...');setTimeout(connect,1500);
+};
 }
 document.getElementById('f').addEventListener('submit',function(e){
 e.preventDefault();
@@ -1085,8 +1113,9 @@ au.addEventListener('click',function(){
 aOn=!aOn;
 if(aOn){
 var AC=window.AudioContext||window.webkitAudioContext;
-if(!actx&&AC)actx=new AC({sampleRate:48000});
-if(actx&&actx.state==='suspended')actx.resume();
+if(!actx&&AC){try{actx=new AC({sampleRate:48000});}catch(_){try{actx=new AC();}catch(__){actx=null;}}}
+if(!actx){aOn=false;setStatus('Web Audio not supported on this TV');return;}
+if(actx.state==='suspended')actx.resume();
 aNext=0;
 au.textContent='Audio: ON';au.style.background='#0284c7';
 }else{

@@ -112,10 +112,15 @@ class ScreenCaptureService : Service() {
     private var recordingRequested: Boolean = false
     private var mediaMuxer: MediaMuxer? = null
     private var muxerVideoTrack: Int = -1
+    private var muxerAudioTrack: Int = -1
     private var muxerStarted: Boolean = false
     private var muxerWaitingKeyframe: Boolean = true
     private var muxerBasePtsUs: Long = -1L
+    private var lastMuxAudioPtsUs: Long = -1L
     private var recordingVideoFormat: MediaFormat? = null
+    private var recordingAudioFormat: MediaFormat? = null
+    @Volatile
+    private var audioCaptureActive: Boolean = false
     private var recordingPfd: ParcelFileDescriptor? = null
     private var recordingMediaUri: Uri? = null
     private var recordingFilePath: String? = null
@@ -148,6 +153,8 @@ class ScreenCaptureService : Service() {
     private var streamStartUs = 0L
     @Volatile
     private var videoPtsOffsetUs: Long? = null
+    @Volatile
+    private var lastEmittedVideoPtsUs: Long = -1L
     @Volatile
     private var activeEncoderWidth = 0
     @Volatile
@@ -274,6 +281,7 @@ class ScreenCaptureService : Service() {
                 return START_NOT_STICKY
             }
             audioVolume = intent.getFloatExtra(EXTRA_VOLUME, 0.7f).coerceIn(0f, 1f)
+            currentVolume = audioVolume
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_SET_PRESET) {
@@ -363,6 +371,7 @@ class ScreenCaptureService : Service() {
             audioMuted = intent.getBooleanExtra(EXTRA_MUTED, false)
             audioVolume = intent.getFloatExtra(EXTRA_VOLUME, 0.7f).coerceIn(0f, 1f)
             currentMuted = audioMuted
+            currentVolume = audioVolume
             currentPreset = preset
             useHevc = (requestedHevc || preset == PRESET_HIGH_QUALITY)
                 && preset != PRESET_CHEAP_TV_540P
@@ -387,6 +396,7 @@ class ScreenCaptureService : Service() {
             lastTelemetryMs = System.nanoTime() / 1_000_000L
             streamStartUs = System.nanoTime() / 1000L
             videoPtsOffsetUs = null
+            lastEmittedVideoPtsUs = -1L
             capturedContentVisible = true
             txFramesCount.set(0L)
             latestCodecConfig = null
@@ -646,12 +656,26 @@ class ScreenCaptureService : Service() {
                             val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             val isKeyframe = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                             val alignedPtsUs = if (isConfig) {
-                                streamPtsUs()
+                                streamPtsUs().coerceAtLeast(
+                                    if (lastEmittedVideoPtsUs >= 0L) lastEmittedVideoPtsUs else 0L
+                                )
                             } else {
                                 if (videoPtsOffsetUs == null && info.presentationTimeUs > 0L) {
-                                    videoPtsOffsetUs = streamPtsUs() - info.presentationTimeUs
+                                    val targetStart = if (lastEmittedVideoPtsUs >= 0L) {
+                                        maxOf(streamPtsUs(), lastEmittedVideoPtsUs + 1L)
+                                    } else {
+                                        streamPtsUs()
+                                    }
+                                    videoPtsOffsetUs = targetStart - info.presentationTimeUs
                                 }
-                                (info.presentationTimeUs + (videoPtsOffsetUs ?: 0L)).coerceAtLeast(0L)
+                                val candidate = (info.presentationTimeUs + (videoPtsOffsetUs ?: 0L)).coerceAtLeast(0L)
+                                val mono = if (lastEmittedVideoPtsUs >= 0L && candidate <= lastEmittedVideoPtsUs) {
+                                    lastEmittedVideoPtsUs + 1L
+                                } else {
+                                    candidate
+                                }
+                                lastEmittedVideoPtsUs = mono
+                                mono
                             }
                             if (isConfig) {
                                 wireFlags = wireFlags or WirePacket.FLAG_CONFIG_SPS_PPS
@@ -795,6 +819,11 @@ class ScreenCaptureService : Service() {
         bitrateBps: Int,
         fps: Int
     ) {
+        val recordingActive = synchronized(recordingLock) { recordingRequested || mediaMuxer != null }
+        if (recordingActive) {
+            applyBitrateUpdate(bitrateBps)
+            return
+        }
         val handler = encoderHandler ?: return
         synchronized(encoderLock) {
             if (!running.get()) return
@@ -804,7 +833,6 @@ class ScreenCaptureService : Service() {
             try {
                 latestCodecConfig = null
                 justEmittedConfig = false
-                videoPtsOffsetUs = null
                 val pair = createAndConfigureVideoEncoder(handler, width, height, bitrateBps, fps)
                 newEncoder = pair.first
                 newSurface = pair.second
@@ -886,18 +914,27 @@ class ScreenCaptureService : Service() {
             }
             record.startRecording()
             audioRecord = record
+            audioCaptureActive = true
 
             audioThread = Thread({
                 var opusMc = createOpusAudioEncoder()
+                var aacMc: MediaCodec? = null
+                var aacFailed = false
                 val outInfo = MediaCodec.BufferInfo()
+                val aacOutInfo = MediaCodec.BufferInfo()
                 // 20 ms @ 48 kHz stereo PCM16 = 3840 bytes
                 val pcmBatch = ByteArray(AUDIO_BATCH_BYTES)
                 try {
                     while (running.get()) {
                         val read = record.read(pcmBatch, 0, pcmBatch.size)
-                        if (read <= 0 || audioMuted) continue
+                        if (read <= 0) continue
                         val vol = audioVolume
-                        if (vol < 0.99f) {
+                        val isSilent = audioMuted || vol <= 0.001f
+                        if (isSilent) {
+                            if (recordingRequested) {
+                                Arrays.fill(pcmBatch, 0, read, 0.toByte())
+                            }
+                        } else if (vol < 0.99f) {
                             val gain = vol * vol
                             var i = 0
                             while (i + 1 < read) {
@@ -911,6 +948,57 @@ class ScreenCaptureService : Service() {
                             }
                         }
                         val ptsUs = streamPtsUs()
+
+                        if (recordingRequested) {
+                            if (!aacFailed) {
+                                if (aacMc == null) {
+                                    aacMc = createAacAudioEncoder()
+                                    if (aacMc == null) {
+                                        aacFailed = true
+                                        audioCaptureActive = false
+                                        synchronized(recordingLock) {
+                                            if (mediaMuxer != null && !muxerStarted && recordingVideoFormat != null) {
+                                                tryStartMuxerLocked()
+                                            }
+                                        }
+                                    }
+                                }
+                                val activeAac = aacMc
+                                if (activeAac != null && !encodeAndMuxAac(activeAac, pcmBatch, read, ptsUs, aacOutInfo)) {
+                                    try {
+                                        activeAac.stop()
+                                    } catch (_: Exception) {
+                                    }
+                                    try {
+                                        activeAac.release()
+                                    } catch (_: Exception) {
+                                    }
+                                    aacMc = null
+                                    aacFailed = true
+                                    audioCaptureActive = false
+                                    synchronized(recordingLock) {
+                                        if (mediaMuxer != null && !muxerStarted && recordingVideoFormat != null) {
+                                            tryStartMuxerLocked()
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            aacFailed = false
+                            if (aacMc != null) {
+                                try {
+                                    aacMc.stop()
+                                } catch (_: Exception) {
+                                }
+                                try {
+                                    aacMc.release()
+                                } catch (_: Exception) {
+                                }
+                                aacMc = null
+                            }
+                        }
+
+                        if (isSilent) continue
 
                         if (browserModeActive) {
                             val bSrv = browserServer
@@ -939,6 +1027,12 @@ class ScreenCaptureService : Service() {
                         sendBatchedPcmFallback(pcmBatch, read, ptsUs)
                     }
                 } finally {
+                    audioCaptureActive = false
+                    synchronized(recordingLock) {
+                        if (mediaMuxer != null && !muxerStarted && recordingVideoFormat != null) {
+                            tryStartMuxerLocked()
+                        }
+                    }
                     try {
                         opusMc?.stop()
                     } catch (_: Exception) {
@@ -947,14 +1041,107 @@ class ScreenCaptureService : Service() {
                         opusMc?.release()
                     } catch (_: Exception) {
                     }
+                    try {
+                        aacMc?.stop()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        aacMc?.release()
+                    } catch (_: Exception) {
+                    }
                 }
             }, "sm-audio-cap").apply { start() }
         } catch (_: Exception) {
+            audioCaptureActive = false
             try {
                 record?.release()
             } catch (_: Exception) {
             }
             audioRecord = null
+        }
+    }
+
+    private fun createAacAudioEncoder(): MediaCodec? {
+        var mc: MediaCodec? = null
+        return try {
+            val fmt = MediaFormat.createAudioFormat(
+                MediaFormat.MIMETYPE_AUDIO_AAC,
+                48_000,
+                2
+            ).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, AUDIO_BATCH_BYTES)
+            }
+            mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            mc.start()
+            mc
+        } catch (_: Exception) {
+            try {
+                mc?.release()
+            } catch (_: Exception) {
+            }
+            null
+        }
+    }
+
+    private fun encodeAndMuxAac(
+        mc: MediaCodec,
+        pcm: ByteArray,
+        length: Int,
+        ptsUs: Long,
+        outInfo: MediaCodec.BufferInfo
+    ): Boolean {
+        return try {
+            var offset = 0
+            var chunkPts = ptsUs
+            while (offset < length && running.get()) {
+                val inIdx = mc.dequeueInputBuffer(5_000L)
+                if (inIdx < 0) break
+                val buf = mc.getInputBuffer(inIdx) ?: break
+                buf.clear()
+                val toWrite = (length - offset).coerceAtMost(buf.remaining())
+                if (toWrite <= 0) {
+                    mc.queueInputBuffer(inIdx, 0, 0, chunkPts, 0)
+                    break
+                }
+                buf.put(pcm, offset, toWrite)
+                mc.queueInputBuffer(inIdx, 0, toWrite, chunkPts, 0)
+                offset += toWrite
+                chunkPts += (toWrite * 1_000_000L) / PCM_BYTES_PER_SEC
+            }
+
+            while (true) {
+                val outIdx = mc.dequeueOutputBuffer(outInfo, 0)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    synchronized(recordingLock) {
+                        recordingAudioFormat = mc.outputFormat
+                        if (recordingRequested) {
+                            if (mediaMuxer != null && !muxerStarted) {
+                                tryStartMuxerLocked()
+                            } else if (mediaMuxer == null && recordingVideoFormat != null) {
+                                startMediaMuxerLocked(recordingVideoFormat!!)
+                            }
+                        }
+                    }
+                    continue
+                }
+                if (outIdx < 0) break
+                val outBuf = mc.getOutputBuffer(outIdx)
+                val isConfig = (outInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                if (!isConfig && outBuf != null && outInfo.size > 0) {
+                    outBuf.position(outInfo.offset)
+                    outBuf.limit(outInfo.offset + outInfo.size)
+                    val aacBytes = ByteArray(outInfo.size)
+                    outBuf.get(aacBytes)
+                    writeAudioSampleToMuxer(aacBytes, outInfo.presentationTimeUs)
+                }
+                mc.releaseOutputBuffer(outIdx, false)
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -1506,13 +1693,51 @@ class ScreenCaptureService : Service() {
                 muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             }
             mediaMuxer = muxer
+            recordingVideoFormat = format
             muxerVideoTrack = muxer.addTrack(format)
-            muxer.start()
-            muxerStarted = true
+            muxerAudioTrack = -1
+            muxerStarted = false
             muxerWaitingKeyframe = true
             muxerBasePtsUs = -1L
+            lastMuxAudioPtsUs = -1L
+            tryStartMuxerLocked()
         } catch (_: Throwable) {
             cleanupFailedMuxerLocked()
+        }
+    }
+
+    private fun tryStartMuxerLocked() {
+        val muxer = mediaMuxer ?: return
+        if (muxerStarted) return
+        if (recordingVideoFormat == null) return
+        val audioFmt = recordingAudioFormat
+        if (audioFmt == null && audioCaptureActive) {
+            return
+        }
+        if (audioFmt != null && muxerAudioTrack < 0) {
+            muxerAudioTrack = muxer.addTrack(audioFmt)
+        }
+        muxer.start()
+        muxerStarted = true
+        muxerWaitingKeyframe = true
+        muxerBasePtsUs = -1L
+        lastMuxAudioPtsUs = -1L
+    }
+
+    private fun writeAudioSampleToMuxer(bytes: ByteArray, ptsUs: Long) {
+        synchronized(recordingLock) {
+            val muxer = mediaMuxer ?: return
+            if (!muxerStarted || muxerAudioTrack < 0 || muxerWaitingKeyframe) return
+            var relPtsUs = (ptsUs - muxerBasePtsUs).coerceAtLeast(0L)
+            if (lastMuxAudioPtsUs >= 0L && relPtsUs <= lastMuxAudioPtsUs) {
+                relPtsUs = lastMuxAudioPtsUs + 1L
+            }
+            lastMuxAudioPtsUs = relPtsUs
+            muxerBufferInfo.set(0, bytes.size, relPtsUs, 0)
+            try {
+                muxer.writeSampleData(muxerAudioTrack, ByteBuffer.wrap(bytes), muxerBufferInfo)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -1542,9 +1767,12 @@ class ScreenCaptureService : Service() {
         }
         mediaMuxer = null
         muxerVideoTrack = -1
+        muxerAudioTrack = -1
         muxerStarted = false
         muxerWaitingKeyframe = true
         muxerBasePtsUs = -1L
+        lastMuxAudioPtsUs = -1L
+        recordingAudioFormat = null
         try {
             recordingPfd?.close()
         } catch (_: Throwable) {
@@ -1571,9 +1799,12 @@ class ScreenCaptureService : Service() {
             val wroteFrames = muxerStarted && !muxerWaitingKeyframe
             mediaMuxer = null
             muxerVideoTrack = -1
+            muxerAudioTrack = -1
             muxerStarted = false
             muxerWaitingKeyframe = true
             muxerBasePtsUs = -1L
+            lastMuxAudioPtsUs = -1L
+            recordingAudioFormat = null
             if (muxer != null) {
                 try {
                     if (wroteFrames) {
@@ -1617,22 +1848,29 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun notifyStateChanged(active: Boolean) {
+    private fun notifyStateChanged(
+        active: Boolean,
+        browserError: String? = currentBrowserError
+    ) {
         isRunning = active
         val broadcast = Intent(ACTION_STATE_CHANGED).apply {
             setPackage(packageName)
             putExtra(EXTRA_IS_RUNNING, active)
             putExtra(EXTRA_BROWSER_URL, currentBrowserUrl)
             putExtra(EXTRA_BROWSER_PIN, currentBrowserPin)
-            putExtra(EXTRA_BROWSER_ERROR, currentBrowserError)
+            putExtra(EXTRA_BROWSER_ERROR, browserError)
         }
         sendBroadcast(broadcast)
     }
 
     private fun cleanupSessionResources() {
+        val lastBrowserError = currentBrowserError
         stopMediaMuxer()
         synchronized(recordingLock) {
             recordingVideoFormat = null
+            recordingAudioFormat = null
+            muxerAudioTrack = -1
+            lastMuxAudioPtsUs = -1L
         }
         val wasRunning = running.getAndSet(false) || isRunning
         if (activeInstance === this) {
@@ -1760,10 +1998,12 @@ class ScreenCaptureService : Service() {
         activeEncoderWidth = 0
         activeEncoderHeight = 0
         activeEncoderFps = 0
+        lastEmittedVideoPtsUs = -1L
         currentMuted = false
-        currentPreset = PRESET_AUTO_1080P
+        currentVolume = 0.7f
+        currentPreset = PRESET_BALANCED
         if (wasRunning) {
-            notifyStateChanged(false)
+            notifyStateChanged(false, lastBrowserError)
         }
     }
 
@@ -1821,6 +2061,9 @@ class ScreenCaptureService : Service() {
             private set
         @Volatile
         var currentMuted: Boolean = false
+            private set
+        @Volatile
+        var currentVolume: Float = 0.7f
             private set
         @Volatile
         var currentPreset: String = PRESET_BALANCED

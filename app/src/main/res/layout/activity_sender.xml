@@ -207,6 +207,17 @@
                 android:textSize="12sp"
                 android:visibility="gone" />
 
+            <ImageView
+                android:id="@+id/ivBrowserQr"
+                android:layout_width="168dp"
+                android:layout_height="168dp"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginTop="10dp"
+                android:background="#FFFFFF"
+                android:contentDescription="@string/sender_browser_tv"
+                android:padding="6dp"
+                android:visibility="gone" />
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

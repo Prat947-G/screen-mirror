@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -19,6 +20,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.SeekBar
@@ -28,6 +30,7 @@ import com.screenmirror.discovery.DiscoveryManager
 import com.screenmirror.nativecore.NativeEngine
 import com.screenmirror.protocol.PairingAuth
 import com.screenmirror.protocol.WirePacket
+import com.screenmirror.receiver.QrBitmapGenerator
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -55,6 +58,7 @@ class SenderActivity : Activity() {
     private lateinit var chkSingleAppCast: CheckBox
     private lateinit var chkBrowserTvMode: CheckBox
     private lateinit var browserInfoText: TextView
+    private lateinit var ivBrowserQr: ImageView
     private lateinit var laserPointerCard: LinearLayout
     private lateinit var laserPointerPad: View
     private lateinit var btnHideLaser: Button
@@ -77,6 +81,8 @@ class SenderActivity : Activity() {
     private var isRecording = false
     private var currentPreset = ScreenCaptureService.PRESET_BALANCED
     private var lastSelectedReceiverName: String? = null
+    private var lastBrowserQrUrl: String? = null
+    private var browserQrBitmap: Bitmap? = null
     private var lastLaserMoveMs = 0L
     private var laserDownTimeMs = 0L
     private var laserDownX = 0f
@@ -147,6 +153,7 @@ class SenderActivity : Activity() {
         chkSingleAppCast = findViewById(R.id.chkSingleAppCast)
         chkBrowserTvMode = findViewById(R.id.chkBrowserTvMode)
         browserInfoText = findViewById(R.id.senderBrowserInfoText)
+        ivBrowserQr = findViewById(R.id.ivBrowserQr)
         laserPointerCard = findViewById(R.id.laserPointerCard)
         laserPointerPad = findViewById(R.id.laserPointerPad)
         btnHideLaser = findViewById(R.id.btnHideLaser)
@@ -230,6 +237,17 @@ class SenderActivity : Activity() {
         }
         btnMuteAudio.setOnClickListener {
             isMuted = !isMuted
+            if (!isMuted && volumeSeekBar.progress == 0) {
+                volumeSeekBar.progress = 50
+                audioVolume = 0.5f
+                volumePercentText.text = "50%"
+                if (isCasting) {
+                    startService(Intent(this, ScreenCaptureService::class.java).apply {
+                        action = ScreenCaptureService.ACTION_SET_VOLUME
+                        putExtra(ScreenCaptureService.EXTRA_VOLUME, audioVolume)
+                    })
+                }
+            }
             updateMuteButtonUi()
             if (isCasting) {
                 startService(Intent(this, ScreenCaptureService::class.java).apply {
@@ -328,6 +346,10 @@ class SenderActivity : Activity() {
         )
         if (ScreenCaptureService.isRunning) {
             isMuted = ScreenCaptureService.currentMuted
+            audioVolume = ScreenCaptureService.currentVolume
+            val volPct = (audioVolume * 100f).toInt().coerceIn(0, 100)
+            volumeSeekBar.progress = volPct
+            volumePercentText.text = "$volPct%"
             currentPreset = ScreenCaptureService.currentPreset
             isRecording = ScreenCaptureService.currentRecording
             updateMuteButtonUi()
@@ -432,6 +454,30 @@ class SenderActivity : Activity() {
         } else {
             browserInfoText.visibility = View.GONE
         }
+        if (active && !browserUrl.isNullOrBlank()) {
+            if (browserUrl != lastBrowserQrUrl || browserQrBitmap == null || browserQrBitmap?.isRecycled == true) {
+                val bmp = QrBitmapGenerator.generateBitmap(browserUrl, 320)
+                if (bmp != null) {
+                    ivBrowserQr.setImageBitmap(bmp)
+                    if (browserQrBitmap != null && browserQrBitmap !== bmp && !browserQrBitmap!!.isRecycled) {
+                        browserQrBitmap!!.recycle()
+                    }
+                    browserQrBitmap = bmp
+                    lastBrowserQrUrl = browserUrl
+                    ivBrowserQr.visibility = View.VISIBLE
+                } else {
+                    ivBrowserQr.visibility = View.GONE
+                }
+            } else {
+                ivBrowserQr.visibility = View.VISIBLE
+            }
+        } else {
+            ivBrowserQr.visibility = View.GONE
+            ivBrowserQr.setImageBitmap(null)
+            browserQrBitmap?.let { if (!it.isRecycled) it.recycle() }
+            browserQrBitmap = null
+            lastBrowserQrUrl = null
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -489,6 +535,10 @@ class SenderActivity : Activity() {
     }
 
     override fun onDestroy() {
+        ivBrowserQr.setImageBitmap(null)
+        browserQrBitmap?.let { if (!it.isRecycled) it.recycle() }
+        browserQrBitmap = null
+        lastBrowserQrUrl = null
         discovery.release()
         super.onDestroy()
     }
