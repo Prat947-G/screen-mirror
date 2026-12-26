@@ -304,7 +304,8 @@ public final class PairingAuth {
                     .multiply(p.x.add(delta))
                     .mod(P);
             BigInteger x3 = alpha.multiply(alpha).subtract(EIGHT.multiply(beta)).mod(P);
-            BigInteger z3 = p.y.add(p.z).modPow(BigInteger.TWO, P)
+            BigInteger yPlusZ = p.y.add(p.z);
+            BigInteger z3 = yPlusZ.multiply(yPlusZ).mod(P)
                     .subtract(gamma).subtract(delta).mod(P);
             BigInteger gammaSq = gamma.multiply(gamma).mod(P);
             BigInteger y3 = alpha.multiply(FOUR.multiply(beta).subtract(x3))
@@ -343,7 +344,8 @@ public final class PairingAuth {
             BigInteger y3 = r.multiply(v.subtract(x3))
                     .subtract(s1.multiply(j).shiftLeft(1))
                     .mod(P);
-            BigInteger z3 = p.z.add(q.z).modPow(BigInteger.TWO, P)
+            BigInteger zSum = p.z.add(q.z);
+            BigInteger z3 = zSum.multiply(zSum).mod(P)
                     .subtract(z1z1).subtract(z2z2).multiply(h).mod(P);
             if (z3.signum() == 0) {
                 return JacPoint.INFINITY;
