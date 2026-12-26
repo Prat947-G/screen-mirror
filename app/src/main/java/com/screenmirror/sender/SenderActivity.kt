@@ -553,7 +553,7 @@ class SenderActivity : Activity() {
                 telemetryText.text = "Encrypted native transport unavailable; cannot start insecure stream"
                 return
             }
-            val parsed = DiscoveryManager.parseTargetEndpoint(rawTarget)
+            val parsed = DiscoveryManager.parseTargetEndpoint(rawTarget, isDebuggable())
             if (parsed == null) {
                 telemetryText.text = "Enter a valid LAN IPv4:port (1024-65535) or sm:// link"
                 return
@@ -614,7 +614,7 @@ class SenderActivity : Activity() {
             return
         }
 
-        val parsed = DiscoveryManager.parseTargetEndpoint(rawTarget)
+        val parsed = DiscoveryManager.parseTargetEndpoint(rawTarget, isDebuggable())
         val pin = pinInput.text.toString().trim()
         if (parsed == null || !PairingAuth.isValidPinFormat(pin)) {
             telemetryText.text = "Invalid target endpoint or PIN"
@@ -636,10 +636,14 @@ class SenderActivity : Activity() {
             return
         }
         targetInput.setText(parsed.asEndpoint())
-        if (!parsed.pinHint.isNullOrBlank() && PairingAuth.isValidPinFormat(parsed.pinHint)) {
+        val hasValidPin = !parsed.pinHint.isNullOrBlank() && PairingAuth.isValidPinFormat(parsed.pinHint)
+        if (hasValidPin) {
             pinInput.setText(parsed.pinHint)
+            telemetryText.text = "QR loaded (${parsed.asEndpoint()}). Starting pairing..."
+            requestScreenCaptureConsent()
+        } else {
+            telemetryText.text = "QR loaded (${parsed.asEndpoint()}). Enter 6-digit TV PIN and tap Start Mirroring."
         }
-        telemetryText.text = "QR loaded (${parsed.asEndpoint()}). Verify PIN and tap Start Mirroring."
     }
 
     private fun startBrowserOnlyService(resultCode: Int, data: Intent) {
@@ -665,6 +669,9 @@ class SenderActivity : Activity() {
                 "Cannot start capture service while backgrounded: ${e.message ?: "start disallowed"}"
         }
     }
+
+    private fun isDebuggable(): Boolean =
+        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     private fun performHandshakeAndStart(
         resultCode: Int,
@@ -694,7 +701,7 @@ class SenderActivity : Activity() {
             var localPort = 0
             var udpChallenge: WirePacket? = null
             DatagramSocket(0).use { sock ->
-                discovery.bindSocketToLan(sock)
+                if (parsed.host != "127.0.0.1") discovery.bindSocketToLan(sock)
                 localPort = sock.localPort
                 sock.soTimeout = UDP_HELLO_RETRY_MS
                 sock.send(DatagramPacket(helloRaw, helloRaw.size, targetSockAddr))
@@ -803,7 +810,9 @@ class SenderActivity : Activity() {
         helloRaw: ByteArray
     ): PairingAuth.DirectionalKeys {
         Socket().use { tcp ->
-            discovery.bindSocketToLan(tcp)
+            if (targetSockAddr.address?.hostAddress != "127.0.0.1") {
+                discovery.bindSocketToLan(tcp)
+            }
             tcp.tcpNoDelay = true
             tcp.connect(targetSockAddr, TCP_CONNECT_TIMEOUT_MS)
             tcp.soTimeout = HANDSHAKE_TIMEOUT_MS.toInt()

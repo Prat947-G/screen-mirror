@@ -317,7 +317,8 @@ class ScreenCaptureService : Service() {
 
         try {
             val hasEndpoint = !endpoint.isNullOrBlank()
-            val parsedTarget = if (hasEndpoint) DiscoveryManager.parseTargetEndpoint(endpoint) else null
+            val isDebug = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            val parsedTarget = if (hasEndpoint) DiscoveryManager.parseTargetEndpoint(endpoint, isDebug) else null
             val keys = handoff?.keys
             val validNativeTarget = hasEndpoint
                 && parsedTarget != null

@@ -20,7 +20,7 @@
     <string name="sender_laser_hide">Hide</string>
     <string name="sender_mute_audio">Mute Audio</string>
     <string name="sender_unmute_audio">Unmute Audio</string>
-    <string name="sender_preset_high_quality">Preset: High Quality 1080p60</string>
+    <string name="sender_preset_high_quality">Preset: High 1080p60</string>
     <string name="sender_preset_auto">Preset: Auto 1080p</string>
     <string name="sender_preset_balanced">Preset: Balanced</string>
     <string name="sender_preset_low_latency">Preset: Low Latency</string>

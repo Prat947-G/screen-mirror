@@ -435,7 +435,7 @@ class DiscoveryManager(private val context: Context) {
          * IPv4-mapped IPv6 prefix, and returns a canonicalized literal LAN IPv4 address
          * ({@code "$o0.$o1.$o2.$o3"}), or {@code null} if invalid.
          */
-        fun normalizeLanIpv4(raw: String?): String? {
+        fun normalizeLanIpv4(raw: String?, allowLoopback: Boolean = false): String? {
             if (raw.isNullOrBlank()) return null
             var candidate = raw.trim()
             if (candidate.startsWith("[") && candidate.endsWith("]") && candidate.length > 2) {
@@ -448,16 +448,17 @@ class DiscoveryManager(private val context: Context) {
             if (candidate.startsWith("::ffff:", ignoreCase = true)) {
                 candidate = candidate.substring(7).trim()
             }
-            return parseCanonicalLanIpv4(candidate)
+            return parseCanonicalLanIpv4(candidate, allowLoopback)
         }
 
         /**
          * Validates that {@code host} is a literal RFC 1918 private or link-local IPv4 address
          * without performing DNS resolution.
          */
-        fun isValidLanIpv4(host: String?): Boolean = parseCanonicalLanIpv4(host) != null
+        fun isValidLanIpv4(host: String?, allowLoopback: Boolean = false): Boolean =
+            parseCanonicalLanIpv4(host, allowLoopback) != null
 
-        private fun parseCanonicalLanIpv4(host: String?): String? {
+        private fun parseCanonicalLanIpv4(host: String?, allowLoopback: Boolean = false): String? {
             if (host.isNullOrBlank()) return null
             val match = IPV4_LITERAL_REGEX.matchEntire(host.trim()) ?: return null
             val o0 = match.groupValues[1].toIntOrNull() ?: return null
@@ -472,7 +473,8 @@ class DiscoveryManager(private val context: Context) {
             val isLan = (o0 == 10) ||
                 (o0 == 172 && o1 in 16..31) ||
                 (o0 == 192 && o1 == 168) ||
-                (o0 == 169 && o1 == 254)
+                (o0 == 169 && o1 == 254) ||
+                (allowLoopback && o0 == 127 && o1 == 0 && o2 == 0 && o3 == 1)
             return if (isLan) "$o0.$o1.$o2.$o3" else null
         }
 
@@ -495,7 +497,7 @@ class DiscoveryManager(private val context: Context) {
          * Safely parses a target endpoint ({@code IPv4:port}, bare {@code IPv4}, or {@code sm://})
          * without DNS resolution or unsafe {@code substringBeforeLast(':')} splitting.
          */
-        fun parseTargetEndpoint(raw: String?): DiscoveredReceiver? {
+        fun parseTargetEndpoint(raw: String?, allowLoopback: Boolean = false): DiscoveredReceiver? {
             if (raw == null) return null
             val trimmed = raw.trim()
             if (trimmed.isEmpty() || trimmed.length > 256) return null
@@ -505,7 +507,7 @@ class DiscoveryManager(private val context: Context) {
             val parts = trimmed.split(':')
             if (parts.size > 2) return null
             val host = parts[0].trim()
-            if (!isValidLanIpv4(host)) return null
+            if (!isValidLanIpv4(host, allowLoopback)) return null
             val port = if (parts.size == 2) {
                 parts[1].trim().toIntOrNull() ?: return null
             } else {

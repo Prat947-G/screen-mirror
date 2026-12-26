@@ -75,7 +75,7 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
     @Volatile
     private var audioReceiver: AudioReceiver? = null
     private var hudVisible = true
-    private var includePinInQr = false
+    private var includePinInQr = true
     private var lastQrPayload: String? = null
     private var currentQrBitmap: Bitmap? = null
     @Volatile
@@ -489,7 +489,9 @@ class TvReceiverActivity : Activity(), SurfaceHolder.Callback {
             client.tcpNoDelay = true
             val deadlineNs = System.nanoTime() + TCP_PAIR_MAX_WALL_MS * 1_000_000L
             val rawHost = client.inetAddress?.hostAddress
+            val isDebug = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
             val senderIp = DiscoveryManager.normalizeLanIpv4(rawHost)
+                ?: if (isDebug && (rawHost == "127.0.0.1" || rawHost == "::ffff:127.0.0.1")) "127.0.0.1" else null
             if (senderIp == null) {
                 mainHandler.post {
                     if (pairingRunning.get()) {
